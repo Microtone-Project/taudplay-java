@@ -34,6 +34,24 @@ final class Row {
     }
 
     /** "Instrument byte without retrigger" (no-note-inst and porta+inst rows). */
+    /** The patch an instrument byte re-binds a SOUNDING note to (no trigger:
+     *  the byte alone, or a glide naming its instrument). It takes no turn. In
+     *  round robin and random (§9.11) a note re-bound to the instrument it is
+     *  playing keeps the alternative it sounds, when that one still contains
+     *  it, rather than the next turn's; first match is the first patch, as
+     *  always. */
+    private static Patch rebindPatch(Engine e, Voice v, int instId, int vol) {
+        Inst inst = e.instruments[instId];
+        Patch cur;
+        if (inst.patchMode != Inst.PATCH_MODE_FIRST && v.active && v.instrumentId == instId &&
+                (cur = Inst.patchAt(inst, v.activePatchIndex)) != null && !cur.fallback &&
+                PitchExt.pitchInRange(v.noteVal, cur.pitchStart, cur.dLo, cur.pitchEnd, cur.dHi) &&
+                vol >= cur.volumeStart && vol <= cur.volumeEnd) {
+            return cur;
+        }
+        return Inst.resolvePatch(inst, v.noteVal, vol);
+    }
+
     private static void applyInstrumentChange(Engine e, Voice v, Inst newInst, Patch newPatch,
                                               boolean reAttack, boolean mayCarry) {
         Trigger.applyActiveSample(v, newInst, newPatch);
@@ -252,18 +270,15 @@ final class Row {
                     Trigger.maybeSpawnBackgroundForNna(e, voice, vi, row.instrment);
                     Trigger.triggerMetaOrNote(e, voice, vi, voice.noteVal, row.instrment, trigVol, false);
                 } else if (row.instrment != 0 && !e.instruments[row.instrment].isMeta()) {
+                    Patch newPatch = rebindPatch(e, voice, row.instrment, Trigger.narrowVolAxis(e, voice.noteVolume));
                     voice.instrumentId = row.instrment;
                     Inst newInst = e.instruments[voice.instrumentId];
-                    Patch newPatch = Inst.resolvePatch(newInst, voice.noteVal, Trigger.narrowVolAxis(e, voice.noteVolume));
                     applyInstrumentChange(e, voice, newInst, newPatch, false, false);
                 }
                 scheduleDxnyAction(voice, sArg, sDelayTick);
             } else if (note == 0x0001) {
                 if (sDelayTick > 0) deferNote(voice, sDelayTick, 0x0001);
-                else {
-                    voice.keyOff = true;
-                    Envelope.applyKeyLift(voice, e.instruments[voice.instrumentId]);
-                }
+                else Envelope.keyOff(e, voice, false);
                 scheduleDxnyAction(voice, sArg, sDelayTick);
             } else if (note == 0x0002) {
                 if (sDelayTick > 0) deferNote(voice, sDelayTick, 0x0002);
@@ -298,12 +313,19 @@ final class Row {
                         : dclamp(note + voice.metaForegroundDetune, 0x20, 0xffff);
                     if (row.instrment != 0 && !e.instruments[row.instrment].isMeta()) {
                         boolean mayCarry = !voice.keyOff && !voice.noteFading && row.instrment == voice.instrumentId;
+                        Patch newPatch = rebindPatch(e, voice, row.instrment, Trigger.narrowVolAxis(e, voice.noteVolume));
                         voice.instrumentId = row.instrment;
                         Inst newInst = e.instruments[voice.instrumentId];
-                        Patch newPatch = Inst.resolvePatch(newInst, voice.noteVal, Trigger.narrowVolAxis(e, voice.noteVolume));
                         applyInstrumentChange(e, voice, newInst, newPatch, true, mayCarry);
                     }
-                } else if (sArg >= 0) {
+                    /* A glide triggers nothing, but its row's S $Dxny action
+                     * is still the row's: $n, $y ticks after tick $x. */
+                    scheduleDxnyAction(voice, sArg, sDelayTick);
+                } else if (sDelayTick > 0) {
+                    /* Only a delay defers: S $D0ny triggers now, as a
+                     * sentinel's does, and its action is scheduled below —
+                     * deferred to tick 0 it was never triggered, the tick
+                     * events running from tick 1. */
                     voice.noteDelayTick = sDelayTick;
                     voice.delayedNote = note;
                     voice.delayedInst = row.instrment;
@@ -335,6 +357,10 @@ final class Row {
             if (e.tsWideCells && row.effect2 != 0) {
                 Effects.applyEffectRow(e, voice, vi, row.effect2, row.effectArg2, ext2, hasExt2);
             }
+
+            /* The row's pan reaches the lane's layer children now, not at the
+             * end of the tick they would otherwise sound at the wrong place. */
+            Tick.syncLaneChildrenPosition(e, vi);
         }
     }
 

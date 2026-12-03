@@ -90,13 +90,6 @@ final class Engine {
     int mulberry = 1;
 
     /* Tables. */
-    /* The sinc kernel (engine spec §8.3): sincTable[i] is the Hann-windowed
-     * sinc at i ÷ SINC_PRECISION samples from the centre, and 0 at the last
-     * entry, where the window ends. sincPhase is the same numbers laid out
-     * for the sampler: row p holds the six coefficients of sub-sample phase
-     * p, for the taps −2…+3. */
-    final double[] sincTable = new double[SINC_TABLE_SIZE + 1];
-    final double[] sincPhase = new double[SINC_PRECISION * SINC_TAPS];
     /* The FM racks' oversampling factor at this rate, and their low-pass:
      * b0, b1, b2, a1, a2 of each section (a0 = 1), in the order they run. */
     int fmOversample;
@@ -367,12 +360,15 @@ final class Engine {
         imixGen++;   /* byte 255 of every record may have moved */
     }
 
-    void uploadInstrumentPatches(int slot, byte[] bytes, int off, int len) {
+    void uploadInstrumentPatches(int slot, byte[] bytes, int off, int len, int mode) {
         Inst inst = instruments[slot & 0x3ff];
         Patch[] patches = Inst.parsePatchesBlob(bytes, off, len);
         inst.extraPatches = patches;
         inst.patchCount = patches != null ? patches.length : 0;
+        /* Mode 3 is reserved (§9.10) and plays as first match. */
+        inst.patchMode = mode == Inst.PATCH_MODE_ROUND_ROBIN || mode == Inst.PATCH_MODE_RANDOM ? mode : Inst.PATCH_MODE_FIRST;
         PitchExt.apply(this, inst);
+        Inst.resetPatchTurns(this, inst);
     }
 
     void setCellFormat(boolean wide) {
@@ -485,6 +481,11 @@ final class Engine {
         masterGlide.cur = Double.NaN;
         for (int i = 0; i < bgCount; i++) bg[i] = null;
         bgCount = 0;
+        /* …and every keyboard map's turns (§9.11): a playback from one place
+         * chooses the same alternatives every time it is played. */
+        for (int i = 0; i < NUM_INST_SLOTS; i++) {
+            if (instruments[i].patchMode != Inst.PATCH_MODE_FIRST) Inst.resetPatchTurns(this, instruments[i]);
+        }
         if (mastering != null) mastering.reset();
         /* …and the instruments' chains (item 217) for the same reason: a
          * reverb tail or a delay line still holding the previous take is

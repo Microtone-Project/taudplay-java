@@ -9,7 +9,7 @@ package net.torvald.taudplay;
 final class C {
     private C() {}
 
-    static final int TAUD_CHUNK = 128;
+    static final int TAUD_CHUNK = 512;
     static final int TAUD_DEFAULT_RATE = 48000;
     static final int TRACKER_CHUNK = TAUD_CHUNK;
     static final int MAX_BG_VOICES = 64;
@@ -57,10 +57,10 @@ final class C {
     static final int INTERP_SNES = 4;
     static final int INTERP_NES_DPCM = 5;
 
-    static final int SINC_WIDTH = 3;
-    static final int SINC_PRECISION = 1024;
-    static final int SINC_TABLE_SIZE = SINC_PRECISION * SINC_WIDTH;
-    static final int SINC_TAPS = SINC_WIDTH * 2;   /* the taps a phase in [0, 1) reaches: −2…+3 */
+    /* The default interpolation's reach (engine spec §8.3): the 4-point cubic
+     * Hermite reads the bytes i0 − 1 … i0 + 2 around a position in [i0, i0 + 1). */
+    static final int HERMITE_BEHIND = 1;
+    static final int HERMITE_AHEAD = 2;
 
     static final int NUM_INTERRUPTS = 16;
     static final int AUDITION_SLOT = 1024;
@@ -101,6 +101,9 @@ final class C {
     static final int META_TYPE_FM = 4;
     static final int META_TYPE_OPL = 8;
     static final int META_TYPE_PSG = 9;
+    /* Byte 0, bit 2 of a type-4 record: every trigger starts the rack a random
+     * fraction of a period into its sound (File Format §7.7; spec §5.5.1). */
+    static final int META_FM_RANDOM_PHASE = 0x04;
     static final int META_LAYER_FIXED_PITCH = 0x40;
     /** Byte 14 bit 6: the instrument's volume envelopes are 8-bit (file format §7.2). */
     static final int INST_VOLENV8 = 0x40;
@@ -117,6 +120,11 @@ final class C {
     static final int FM_OVERSAMPLE_MAX = 8;
     static final int FM_DEC_SECTIONS = 4;
     static final double FM_DEC_CUTOFF = 0.45;
+    /* A summed operator's highest component, in cycles per output frame, must
+     * be below this at its trigger (spec §5.5.1 "Summed operators"). */
+    static final double FM_SUMMED_LIMIT = 0.4;
+    /* A loop longer than this is not a cycle: its operator stays at the rack's rate. */
+    static final int FM_BAND_SCAN_MAX = 16384;
     static final int FM_WORD_OSC = 0x0000;
     static final int FM_WORD_MOD = 0x0400;
     static final int FM_WORD_FB = 0x0800;

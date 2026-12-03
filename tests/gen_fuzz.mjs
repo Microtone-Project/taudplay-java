@@ -282,11 +282,14 @@ for (let idx = 60; idx < 68; idx++) {
 }
 
 // Layered metainstruments (type 0) and FM racks (type 4).
-// (An FM rack's bit 0 is the editor's Easy Mode mark, not strict layering.)
+// (An FM rack's bit 0 is the editor's Easy Mode mark, not strict layering.
+// Its bit 2 is random phase, set with bit 0 — derived, not drawn, so every
+// seed's stream is unchanged — and the rack starts each note a random
+// fraction of a period into its sound.)
 function metaRecord(idx, type, layers, program, strict) {
   const b = rec(idx);
   b.fill(0);
-  b[0] = ((type & 0xf) << 4) | (strict ? 1 : 0);
+  b[0] = ((type & 0xf) << 4) | (strict ? 1 : 0) | (type === 4 && strict ? 4 : 0);
   b[1] = layers.length;
   b[2] = 0xff; b[3] = 0xff;
   let o = 4;
@@ -373,6 +376,7 @@ function patchRecord(p) {
   if (p.extra) ver |= 0x80;
   if (p.vol) ver |= 0x02;
   if (p.chan) ver |= 0x20;
+  if (p.fb) ver |= 0x40;
   const b8 = (v) => bytes.push(v & 0xff);
   const b16 = (v) => { b8(v); b8(v >>> 8); };
   const b32 = (v) => { b16(v & 0xffff); b16(v >>> 16); };
@@ -384,10 +388,15 @@ function patchRecord(p) {
   if (p.chan) { b8((1 << 4) | p.chanMode); b8(0); b8(0); b8(0); b32(p.ptr2); }
   return bytes;
 }
+// FUZZ_ZONES=1: overlapping patches (file format §9.11) — every map has 2…5
+// patches over a few shared ranges, a quarter of them FALLBACK patches (version
+// byte bit 6), and the entry a mode 0…3 (first match, round robin, random, and
+// the reserved 3, which plays as first match). Off, the stream is unchanged.
+const denseZones = process.env.FUZZ_ZONES === "1";
 const ixmp = [];
 for (const idx of [...sampleInsts.slice(0, 10), oplInsts[0], psgInsts[0], formantInsts[0]]) {
-  if (!chance(0.6)) continue;
-  const n = ri(1, 3);
+  if (!denseZones && !chance(0.6)) continue;
+  const n = denseZones ? ri(2, 5) : ri(1, 3);
   const bytes = [];
   const pitch = [];   // each patch's three pitch words, for an IPit guard
   for (let k = 0; k < n; k++) {
@@ -402,10 +411,15 @@ for (const idx of [...sampleInsts.slice(0, 10), oplInsts[0], psgInsts[0], forman
       extra: chance(0.5), sf: chance(0.5), fade: ri(0, 200), cut: ri(0, 0xffff), res: ri(0, 0x3ff), atten: ri(0, 255),
       vol: chance(0.3), chan: chance(0.4), chanMode: ri(0, 1), ptr2: s2.ptr,
     };
+    if (denseZones) {
+      pr.ps = pick([0, 0, 0x3000, 0x4800]);
+      [pr.vs, pr.ve] = pick([[0, 63], [0, 63], [0, 31], [20, 63]]);
+      pr.fb = chance(0.25);
+    }
     bytes.push(...patchRecord(pr));
     pitch.push([pr.ps, pr.pe, pr.detune & 0xffff]);
   }
-  ixmp.push({ inst: idx, count: n, bytes, pitch });
+  ixmp.push({ inst: idx, count: n, bytes, pitch, mode: denseZones ? ri(0, 3) : 0 });
 }
 
 // ── patterns ──
@@ -427,6 +441,26 @@ const denseCuts = process.env.FUZZ_CUTS === "1";
 // delayed by an S $Dx in the second effect column. Pair it with
 // FUZZ_LYRIC=1 FUZZ_INSTS=formant.
 const denseGlides = process.env.FUZZ_GLIDES === "1";
+// FUZZ_ZFADE=1: a third of every effect column command is Z $Exxx, the
+// note's own fadeout step (never a spatial slide), which reaches the layer
+// children and rides an NNA ghost — pair it with key-offs, which it follows.
+const denseZFade = process.env.FUZZ_ZFADE === "1";
+const zFadeArg = () => 0xe000 | pick([0, ri(1, 40), ri(1, 40), ri(0, 0xfff)]);
+// FUZZ_ROWFX=1: most rows carry one of the row commands that act on a
+// sounding note — S $Dxny (a delay of 0 included: it triggers at once, and its
+// n/y action still comes), S $2x under vibrato (H) and fine slides (E/F $Fxxx,
+// heard across the row), G and L glides (which keep their row's S $Dxny
+// action) — and a wide-cell song puts a second one in the second column.
+const denseRowFx = process.env.FUZZ_ROWFX === "1";
+const dxnyArg = () => 0xd000 | (ri(0, 3) << 8) | (ri(0, 5) << 4) | ri(0, 4);
+const rowFx = () => {
+  const r = rnd();
+  if (r < 0.3) return [0x1c, dxnyArg];
+  if (r < 0.45) return [0x1c, () => 0x2000 | (ri(0, 15) << 8)];
+  if (r < 0.6) return EFFECTS.find((x) => x[0] === 0x11);
+  if (r < 0.8) return [chance(0.5) ? 0x0e : 0x0f, () => 0xf000 | ri(1, 0x300)];
+  return glideFx();
+};
 const cutArg = () => pick([0x7000, 0x7000, 0x7000, 0x7100, 0x7200, 0x7300, 0x7300, 0x7300, 0x7400, 0x7500, 0x7600]);
 const EFFECTS = [
   [0x01, () => (pick([0, 1, 2, 4, 8, 12, 16, 20, 5, 9]) << 8)],
@@ -607,16 +641,26 @@ if (process.env.FUZZ_IMIX !== "0" && chance(process.env.FUZZ_IMIX ? 1 : 0.7)) {
 }
 function makePattern() {
   const p = new Uint8Array(ROWS * cellBytes);
+  let lastInst = 0;
   for (let r = 0; r < ROWS; r++) {
     const o = r * cellBytes;
     const busy = chance(0.35);
     const note = busy ? (denseGlides && chance(0.25) ? 2 : randNote()) : (chance(0.1) ? 0 : 0);
-    const inst = busy && chance(0.8) ? pick(instChoices) : (chance(0.05) ? pick(instChoices) : 0);
+    let inst = busy && chance(0.8) ? pick(instChoices) : (chance(0.05) ? pick(instChoices) : 0);
+    // FUZZ_ZONES=1: a third of the quiet rows name the lane's last instrument
+    // again, alone — the byte that re-binds a sounding note (row.c
+    // rebind_patch), which must keep the zone it sounds rather than the next turn's.
+    if (denseZones) {
+      if (busy && inst) lastInst = inst;
+      else if (!busy && lastInst && chance(0.3)) inst = lastInst;
+    }
     w16(p, o, note);
     p[o + 2] = inst;
     const volEff = chance(0.6) ? 0 : ri(1, 3);
-    const hasFx = chance(denseS9 || denseCuts || denseGlides ? 0.8 : 0.45);
+    const hasFx = chance(denseS9 || denseCuts || denseGlides || denseZFade || denseRowFx ? 0.8 : 0.45);
     const [op, argf] = !hasFx ? [0, () => 0] : denseS9 && chance(0.5) ? [0x1c, s9Arg]
+      : denseRowFx && chance(0.7) ? rowFx()
+      : denseZFade && chance(0.35) ? [0x23, zFadeArg]
       : denseCuts && chance(0.5) ? [0x1c, cutArg]
       : denseGlides && chance(0.6) ? glideFx() : pick(EFFECTS);
     const arg = hasFx ? argf() : 0;
@@ -641,7 +685,9 @@ function makePattern() {
       const fine = denseRepeat && REPEAT_FINE.has(note) ? REPEAT_FINE.get(note)
         : (p[o + 9] & 0x10) !== 0 ? p[o + 9] & 0x0f : 0;
       p[o + 13] = (fine << 4) | (p[o + 4] & 0x0f);
-      if (denseGlides && (op === 0x10 || op === 0x15) && chance(0.5)) {
+      if (denseRowFx && chance(0.5)) {
+        const [op2, a2] = rowFx(); p[o + 10] = op2; w16(p, o + 11, a2());
+      } else if (denseGlides && (op === 0x10 || op === 0x15) && chance(0.5)) {
         p[o + 10] = 0x1c; w16(p, o + 11, 0xd000 | (ri(1, 3) << 8));
       } else if (denseRepeat && (p[o + 9] & 0xc0) === 0xc0) {
         // Glissando on (S $11) on one row in eight and off (S $10) on another
@@ -733,7 +779,7 @@ sec("PNam", new TextEncoder().encode(`fuzz ${seedArg}\0`));
 if (lanes64) sec("xHDR", Uint8Array.from([1]));
 if (ixmp.length) {
   const bytes = [];
-  for (const e of ixmp) { bytes.push(e.inst & 0xff, e.count & 0xff, (e.count >>> 8) & 0xff, (e.inst >>> 8) & 3, ...e.bytes); }
+  for (const e of ixmp) { bytes.push(e.inst & 0xff, e.count & 0xff, (e.count >>> 8) & 0xff, ((e.inst >>> 8) & 3) | (e.mode << 2), ...e.bytes); }
   sec("Ixmp", Uint8Array.from(bytes));
 }
 if (chance(0.6)) {

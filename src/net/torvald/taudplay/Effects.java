@@ -24,6 +24,37 @@ final class Effects {
         }
     }
 
+    /** What the last tick pass laid over a note that was `was` — vibrato,
+     *  auto-vibrato, the pitch envelope — without a fine slide's lag, so a row
+     *  that moves the note keeps them (§8.8). An arpeggio or a glissando makes
+     *  the pitch step on purpose, so a row move under one starts from the bare
+     *  note. */
+    private static double heldPitchMods(Voice voice, double was) {
+        if (voice.arpActive || voice.glissandoOn || !(voice.renderPitch > 0)) return 0.0;
+        return voice.renderPitch - was - voice.fineSlideLag;
+    }
+
+    /** A fine slide moved the note on the row's first tick, from `was` (§8.8,
+     *  "A slide is motion, not an event"). The note moves at once; what SOUNDS
+     *  hears the step across the row: the lag holds what is still to come,
+     *  each of the row's ticks takes its share and glides it over the tick. A
+     *  note struck on this row, a single-tick row, an arpeggio or a glissando:
+     *  the step is heard at once, as before. */
+    private static void fineSlideRetarget(Engine e, Voice voice, double was) {
+        double mods = heldPitchMods(voice, was);
+        int ticks = e.tickRate + e.finePatternDelayExtra;
+        boolean stepped = voice.snapPlaybackRate || voice.arpActive || voice.glissandoOn;
+        if (stepped || ticks <= 1) {
+            voice.fineSlideLag = 0.0;
+        } else {
+            voice.fineSlideLag -= voice.noteVal - was;
+            voice.fineSlideLag -= voice.fineSlideLag / ticks;
+        }
+        voice.pitchGlideWhole = !stepped;
+        voice.playbackRate = Sampler.computePlaybackRate(e, voice,
+            dclamp(voice.noteVal + mods + voice.fineSlideLag, 0x20, 0xffff), e.tuningRatio);
+    }
+
     static void applyEffectRow(Engine e, Voice voice, int vi, int op, int rawArg, int ext, boolean hasExt) {
         switch (op) {
         case OP_NONE: break;
@@ -110,11 +141,12 @@ final class Effects {
                 if (e.toneMode == 1) nv = Tables.amigaSlideOnce(voice.noteVal, delta);
                 else if (e.toneMode == 2) nv = Tables.linearFreqSlideOnce(voice.noteVal, delta);
                 else nv = voice.noteVal + delta;
+                double was = voice.noteVal;
                 voice.noteVal = dclamp(nv, 0x20, 0xffff);
                 voice.basePitch = voice.noteVal;
                 voice.amigaPeriod = -1.0;
                 voice.linearFreq = -1.0;
-                voice.playbackRate = Sampler.computePlaybackRate(e, voice, voice.noteVal, e.tuningRatio);
+                fineSlideRetarget(e, voice, was);
             } else {
                 voice.slideMode = up ? 2 : 1;
                 voice.slideArg = up ? arg : -arg;
@@ -170,8 +202,11 @@ final class Effects {
             int hi = (arg >> 4) & 0xf, lo = arg & 0xf;
             voice.vibratoActive = true;
             voice.vibratoFineShift = 6;
-            if (lo != 0) voice.volColSlideDown = lo;
-            else if (hi != 0) voice.volColSlideUp = hi;
+            /* The nibbles are a tracker's 1-of-64 steps: × VOL_STEP, like D
+             * and N (effects §3) — the volume column's slides are whole units
+             * already. */
+            if (lo != 0) voice.volColSlideDown = lo * e.volStep;
+            else if (hi != 0) voice.volColSlideUp = hi * e.volStep;
             break;
         }
         case OP_L: {
@@ -179,8 +214,8 @@ final class Effects {
             int arg = raw != 0 ? (voice.mem.l = raw) : voice.mem.l;
             int hi = (arg >> 4) & 0xf, lo = arg & 0xf;
             voice.tonePortaSpeed = voice.mem.g;
-            if (lo != 0) voice.volColSlideDown = lo;
-            else if (hi != 0) voice.volColSlideUp = hi;
+            if (lo != 0) voice.volColSlideDown = lo * e.volStep;
+            else if (hi != 0) voice.volColSlideUp = hi * e.volStep;
             break;
         }
         case OP_M:
@@ -322,6 +357,15 @@ final class Effects {
                 voice.funkSpeed = rawArg & 0xff;
                 break;
             }
+            if ((rawArg & 0xf000) == 0xe000) {
+                /* Z $Exxx — the NOTE's fadeout step, $xxx in the record's
+                 * units (bytes 172…173, a step of 1/1024 a tick), on every
+                 * voice sounding it, layer children included, until its next
+                 * trigger. An NNA ghost takes it along. */
+                int step = rawArg & 0xfff;
+                forEachLayerTarget(e, voice, vi, v -> v.activeFadeoutStep = step);
+                break;
+            }
             if (e.tsSurroundModel == SURROUND_STEREO) break;
             int raw = rawArg & 0xfff;
             int arg = resolveArg(raw, voice.mem.z);
@@ -342,13 +386,15 @@ final class Effects {
             if (e.interpolationMode == INTERP_A500 || e.interpolationMode == INTERP_A1200) e.ledFilterOn = x == 0;
             break;
         case 0x1: voice.glissandoOn = x != 0; break;
-        case 0x2:
+        case 0x2: {
+            double was = voice.noteVal;
             voice.noteVal = dclamp(voice.noteVal + Tables.FINETUNE_OFFSET[x], 0x20, 0xffff);
             voice.basePitch = voice.noteVal;
             voice.amigaPeriod = -1.0;
             voice.linearFreq = -1.0;
-            voice.playbackRate = Sampler.computePlaybackRate(e, voice, voice.noteVal, e.tuningRatio);
+            voice.playbackRate = Sampler.computePlaybackRate(e, voice, voice.noteVal + heldPitchMods(voice, was), e.tuningRatio);
             break;
+        }
         case 0x3: voice.vibratoWave = x & 3; voice.vibratoRetrig = (x & 4) == 0; break;
         case 0x4: voice.tremoloWave = x & 3; voice.tremoloRetrig = (x & 4) == 0; break;
         case 0x5: voice.panbrelloWave = x & 3; voice.panbrelloRetrig = (x & 4) == 0; break;

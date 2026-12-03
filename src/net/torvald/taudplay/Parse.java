@@ -55,6 +55,7 @@ final class Parse {
 
     static final class IxmpEntry {
         int instId;
+        int mode;               /* header byte 3 bits 2…3: Inst.PATCH_MODE_* */
         int off, len;           /* into Doc.projData */
     }
 
@@ -330,6 +331,7 @@ final class Parse {
             java.util.ArrayList<IxmpEntry> list = new java.util.ArrayList<>();
             while (q + 4 <= qEnd) {
                 int instId = (pl[base + q] & 0xff) | ((pl[base + q + 3] & 0x03) << 8);
+                int mode = ((pl[base + q + 3] & 0xff) >> 2) & 0x03;
                 int patchCnt = (pl[base + q + 1] & 0xff) | ((pl[base + q + 2] & 0xff) << 8);
                 int blobLen = 0;
                 boolean ok = true;
@@ -345,6 +347,7 @@ final class Parse {
                 if (!ok) break;
                 IxmpEntry ie = new IxmpEntry();
                 ie.instId = instId;
+                ie.mode = mode;
                 ie.off = base + q;
                 ie.len = blobLen;
                 list.add(ie);
@@ -450,7 +453,7 @@ final class Parse {
         e.setLyrics(doc.lyrics, doc.lyrics.length);
 
         for (IxmpEntry ie : doc.ixmp) {
-            e.uploadInstrumentPatches(ie.instId, doc.projData, ie.off, ie.len);
+            e.uploadInstrumentPatches(ie.instId, doc.projData, ie.off, ie.len, ie.mode);
         }
         /* …and the pitch extensions of the records and patches just loaded. */
         PitchExt.set(e, doc.projData, doc.pitchExtOff, doc.pitchExtLen);

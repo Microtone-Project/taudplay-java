@@ -309,8 +309,7 @@ final class Tick {
     private static void fireNoteAction(Engine e, Voice voice, int vi) {
         switch (voice.delayedAction) {
         case 0:
-            voice.keyOff = true;
-            Envelope.applyKeyLift(voice, e.instruments[voice.instrumentId]);
+            Envelope.keyOff(e, voice, false);
             break;
         case 1:
             Sampler.startCutRamp(e, voice);
@@ -322,11 +321,10 @@ final class Tick {
             voice.noteFading = true;
             break;
         case 4:
-            voice.keyOff = true;
-            Envelope.forceKeyLift(voice);
+            Envelope.keyOff(e, voice, true);
             for (int i = 0; i < e.bgCount; i++) {
                 Voice bg = e.bg[i];
-                if (Spatial.isSoundingChild(e, bg, vi)) { bg.keyOff = true; Envelope.forceKeyLift(bg); }
+                if (Spatial.isSoundingChild(e, bg, vi)) Envelope.keyOff(e, bg, true);
             }
             break;
         default:
@@ -352,6 +350,33 @@ final class Tick {
             : 0;
     }
 
+    /** A layer child's (or FM operator's) place follows its parent's: the
+     *  lane's pan and elevation, the note's, plus the child's own offset from
+     *  the parent's layer. The tick pass does it every tick; the row pass also
+     *  does it the moment a lane's row is done (syncLaneChildrenPosition), or
+     *  a pan column or effect on the row that triggered a metainstrument would
+     *  reach its children a tick late (engine spec §5.5). */
+    static void syncChildPosition(Engine e, Voice bg, Voice parent) {
+        bg.channelPan = parent.channelPan;
+        bg.rowPan = parent.rowPan;
+        bg.panbrelloOffset = parent.panbrelloOffset;
+        bg.panAzimuth = parent.panAzimuth;
+        bg.panElevation = parent.panElevation;
+        bg.notePan = Spatial.boundNotePan(e, parent.notePan + bg.layerRelPan);
+        bg.noteElevation = parent.noteElevation + bg.layerRelElevation;
+    }
+
+    static void syncLaneChildrenPosition(Engine e, int vi) {
+        Voice lane = e.voices[vi];
+        if (!lane.active) return;
+        for (int i = 0; i < e.bgCount; i++) {
+            Voice bg = e.bg[i];
+            if (!bg.active || !bg.isLayerChild) continue;
+            if (bg.fmOperator ? bg.fmParent != lane : bg.sourceChannel != vi) continue;
+            syncChildPosition(e, bg, lane);
+        }
+    }
+
     /** What a row scheduled for a later tick of itself: the note cut (S $Cx),
      *  the delayed note event (S $Dx) and the S $Dxny follow-up action. They
      *  fire at the boundary that STARTS their tick, as a row's own events
@@ -375,8 +400,7 @@ final class Tick {
                  * carry sixteenths — falls through to the trigger. */
                 switch (voice.delayedNote < 0x20 ? (int) voice.delayedNote : -1) {
                 case 0x0001:
-                    voice.keyOff = true;
-                    Envelope.applyKeyLift(voice, e.instruments[voice.instrumentId]);
+                    Envelope.keyOff(e, voice, false);
                     break;
                 case 0x0002:
                     Sampler.startCutRamp(e, voice);
@@ -527,6 +551,17 @@ final class Tick {
                 voice.vibratoLfoPos = Tables.advanceLfoPhase(voice.vibratoLfoPos, voice.mem.huSpeed);
             }
 
+            /* A fine slide's step still to be heard (§8.8): this tick's share
+             * of it, so the row's last tick lands on the note
+             * (Effects.fineSlideRetarget took the row's first share). */
+            boolean lagged = voice.fineSlideLag != 0.0;
+            if (lagged) {
+                int left = e.tickRate + e.finePatternDelayExtra - 1 - e.tickInRow;
+                if (left <= 1 || voice.arpActive || voice.glissandoOn) voice.fineSlideLag = 0.0;
+                else voice.fineSlideLag -= voice.fineSlideLag / left;
+                pitchToMixer = dclamp(pitchToMixer + voice.fineSlideLag, 0x20, 0xffff);
+            }
+
             /* Glissando (S $1x). */
             if (voice.glissandoOn) {
                 int semis = (int) JsMath.trunc((pitchToMixer * 12 + 2048) / 4096);
@@ -581,7 +616,7 @@ final class Tick {
             voice.playbackRate = Sampler.computePlaybackRate(e, voice, finalPitch, e.tuningRatio);
             /* A slide's step glides over the whole tick whatever its size; an
              * arpeggio or glissando on top makes the pitch STEP, so not then. */
-            voice.pitchGlideWhole = slid && !portaJump && !voice.arpActive && !voice.glissandoOn;
+            voice.pitchGlideWhole = (lagged || (slid && !portaJump)) && !voice.arpActive && !voice.glissandoOn;
             voice.renderPitch = finalPitch;
 
             updateFilterCutoff(voice);
@@ -686,8 +721,7 @@ final class Tick {
                 if (parent == null || !parent.active) {
                     if (parent != null && !bg.keyOff && !bg.noteFading) {
                         if (parent.keyOff) {
-                            bg.keyOff = true;
-                            Envelope.applyKeyLift(bg, e.instruments[bg.instrumentId]);
+                            Envelope.keyOff(e, bg, false);
                         } else if (parent.noteFading) {
                             bg.noteFading = true;
                         }
@@ -712,23 +746,14 @@ final class Tick {
                     bg.basePitch = bg.noteVal;
                     bg.amigaPeriod = -1.0;
                     bg.linearFreq = -1.0;
-                    if (parent.keyOff && !bg.keyOff) {
-                        bg.keyOff = true;
-                        Envelope.applyKeyLift(bg, e.instruments[bg.instrumentId]);
-                    }
+                    if (parent.keyOff && !bg.keyOff) Envelope.keyOff(e, bg, false);
                     if (parent.noteFading && !bg.noteFading) bg.noteFading = true;
                     bg.channelVolume = parent.channelVolume;
                     bg.channelVolumeSet = parent.channelVolumeSet;
                     bg.channelPanSet = parent.channelPanSet;
                     bg.noteVolume = parent.noteVolume;
                     bg.rowVolume = parent.rowVolume;
-                    bg.channelPan = parent.channelPan;
-                    bg.rowPan = parent.rowPan;
-                    bg.panbrelloOffset = parent.panbrelloOffset;
-                    bg.panAzimuth = parent.panAzimuth;
-                    bg.panElevation = parent.panElevation;
-                    bg.notePan = Spatial.boundNotePan(e, parent.notePan + bg.layerRelPan);
-                    bg.noteElevation = parent.noteElevation + bg.layerRelElevation;
+                    syncChildPosition(e, bg, parent);
                 }
             }
             Envelope.advanceEnvelope(e, bg, tickSec);

@@ -100,6 +100,26 @@ final class Sampler {
                      : readSamplePoint(e, v, inst, ix, sampleLen, binMax, basePtr);
     }
 
+    /** The 4-point cubic Hermite of spec §8.3 (Catmull-Rom; Niemitalo's
+     *  x-form): the segment's coefficients from the four bytes around it, the
+     *  cubic evaluated term by term. The order of every operation is part of
+     *  the result. */
+    private static double hermite4(double ym1, double y0, double y1, double y2, double x) {
+        double c1 = 0.5 * (y1 - ym1);
+        double c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+        double c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+        return y0 + c1 * x + c2 * (x * x) + c3 * (x * x * x);
+    }
+
+    /** The Hermite's impulse response t samples from its centre: what one
+     *  byte weighs at a position outside [i0, i0 + 1). */
+    private static double hermiteKernel(double t) {
+        double a = Math.abs(t);
+        if (a < 1.0) return (1.5 * a - 2.5) * (a * a) + 1.0;
+        if (a < 2.0) return ((-0.5 * a + 2.5) * a - 4.0) * a + 2.0;
+        return 0.0;
+    }
+
     /** Interpolate ONE channel at the voice's current position WITHOUT advancing it. */
     private static double interpolateChannel(Engine e, Voice v, Inst inst, int interpMode,
                                              int sampleLen, int binMax, long basePtr, int side) {
@@ -109,49 +129,39 @@ final class Sampler {
 
         switch (interpMode) {
         case INTERP_DEFAULT: {
-            /* The windowed sinc of spec §8.3: the position's fraction picks
-             * one of SINC_PRECISION phases (downwards — the kernel is not
-             * interpolated between them), and the phase's coefficients weigh
-             * the bytes around the position. Written out for a kernel of
-             * width 3. */
-            double acc = 0.0;
+            /* The 4-point Hermite of spec §8.3, over the bytes i0 − 1 … i0 + 2. */
             if (plain) {
                 long base = basePtr + i0;
-                /* A trimmed pool also needs every tap inside it, and when one
-                 * is not the clamped path below reads the same zeros the full
-                 * pool holds. */
-                if (i0 >= SINC_WIDTH && i0 + SINC_WIDTH <= sampleLen - 1 && base + SINC_WIDTH <= binMax &&
-                    base + SINC_WIDTH < e.samplePoolLen) {
-                    /* The interior, which is nearly always: every tap is
-                     * inside the sample and the pool, and i0 was not clamped,
-                     * so frac is in [0, 1) and the phase is a row of the table. */
+                /* The interior, which is nearly always: every tap is inside
+                 * the sample and the pool, and i0 was not clamped, so frac is
+                 * in [0, 1). Otherwise the paths below read the same bytes. */
+                if (i0 >= HERMITE_BEHIND && i0 + HERMITE_AHEAD <= sampleLen - 1 && base + HERMITE_AHEAD <= binMax &&
+                    base + HERMITE_AHEAD < e.samplePoolLen) {
                     byte[] bin = e.sampleBin;
                     int b = (int) base;
                     double[] pcm = e.pcmU8;
-                    double[] k = e.sincPhase;
-                    int r = SINC_TAPS * (int) (frac * SINC_PRECISION);
-                    acc += pcm[bin[b - 2] & 0xff] * k[r];
-                    acc += pcm[bin[b - 1] & 0xff] * k[r + 1];
-                    acc += pcm[bin[b] & 0xff] * k[r + 2];
-                    acc += pcm[bin[b + 1] & 0xff] * k[r + 3];
-                    acc += pcm[bin[b + 2] & 0xff] * k[r + 4];
-                    acc += pcm[bin[b + 3] & 0xff] * k[r + 5];
-                    return acc;
+                    return hermite4(pcm[bin[b - 1] & 0xff], pcm[bin[b] & 0xff], pcm[bin[b + 1] & 0xff],
+                                    pcm[bin[b + 2] & 0xff], frac);
                 }
             }
-            /* The same sum where a tap may fall off the sample (it reads the
-             * nearest byte the sample has), where the position itself has
-             * left it (frac is then outside [0, 1), and the taps it still
-             * reaches are the ones within SINC_WIDTH of it), or where the
-             * instrument's bytes are being modified as they are read. */
-            double qd = Math.floor(frac * SINC_PRECISION);
-            if (!(qd >= -2.0 * SINC_TABLE_SIZE && qd <= 2.0 * SINC_TABLE_SIZE)) return 0.0; /* out of every tap's reach */
-            int q = (int) qd;
-            for (int j = -SINC_WIDTH; j <= SINC_WIDTH; j++) {
-                int idx = Math.abs(j * SINC_PRECISION - q);
-                if (idx >= SINC_TABLE_SIZE) continue;
-                acc += (plain ? poolPoint(e, sampleLen, binMax, basePtr, i0 + j)
-                              : readSamplePoint(e, v, inst, i0 + j, sampleLen, binMax, basePtr)) * e.sincTable[idx];
+            /* A tap off the sample reads the nearest byte it has; the
+             * instrument's bytes may be modified as they are read. */
+            if (frac >= 0.0 && frac < 1.0) {
+                return hermite4(read(plain, e, v, inst, i0 - 1, sampleLen, binMax, basePtr),
+                                read(plain, e, v, inst, i0, sampleLen, binMax, basePtr),
+                                read(plain, e, v, inst, i0 + 1, sampleLen, binMax, basePtr),
+                                read(plain, e, v, inst, i0 + 2, sampleLen, binMax, basePtr), frac);
+            }
+            /* The position itself has left the sample (a funk-repeat window
+             * may reach past its end): frac is outside [0, 1), and the bytes
+             * still within the kernel's two samples of it are summed by their
+             * weight. Past those the voice is silent. */
+            if (!(frac > -4.0 && frac < 5.0)) return 0.0; /* out of every tap's reach */
+            double acc = 0.0;
+            for (int j = -2; j <= 3; j++) {
+                double w = hermiteKernel(frac - j);
+                if (w == 0.0) continue;
+                acc += read(plain, e, v, inst, i0 + j, sampleLen, binMax, basePtr) * w;
             }
             return acc;
         }
@@ -228,9 +238,38 @@ final class Sampler {
     static void startRampOut(Engine e, Voice v) { beginRampOut(v, e.rampOutSamples); }
     static void startCutRamp(Engine e, Voice v) { beginRampOut(v, e.attackRampSamples); }
 
+    /** advanceSamplePos where there is no funk window and no extended funk:
+     *  the loop is the sample's own, and this is the arithmetic below with the
+     *  windows' bookkeeping left out — the path nearly every fetch takes (an
+     *  FM rack's operators take it several times an output sample). */
+    private static void advancePlain(Engine e, Voice v, int sampleLen, double step) {
+        double start = v.activeSampleLoopStart;
+        double end = dmax(v.activeSampleLoopEnd, 1.0);
+        if (v.forward) {
+            v.samplePos += step;
+            int mode = ((v.activeLoopMode & 0x04) != 0 && v.keyOff) ? 0 : v.activeLoopMode & 3;
+            if (mode == 1) {
+                if (v.samplePos >= end) v.samplePos -= dmax(end - start, 1.0);
+            } else if (mode == 2) {
+                if (v.samplePos >= end) { v.samplePos = end; v.forward = false; }
+            } else if (v.samplePos >= sampleLen) {
+                v.samplePos = dmax(sampleLen - 1, 0.0);
+                startRampOut(e, v);
+            }
+        } else {
+            v.samplePos -= step;
+            if (v.samplePos < start) { v.samplePos = start; v.forward = true; }
+        }
+    }
+
     /** Step samplePos by `step` — the playback rate, or its share of one of an
      *  oversampled rack's sub-steps — and apply the loop/end rules. */
     private static void advanceSamplePos(Engine e, Voice v, Inst inst, int sampleLen, double step) {
+        if (v.funkPos < 0 && v.funkWindow < 0 && !SampleMod.isExtFunkOp(inst.modOpExt)) {
+            advancePlain(e, v, sampleLen, step);
+            return;
+        }
+
         boolean zWindowed = v.funkPos >= 0 || v.funkWindow >= 0;
         double zLoopStart = v.funkWindow >= 0 ? v.funkWindow : v.activeSampleLoopStart;
         double zLoopEnd = zWindowed
@@ -400,6 +439,61 @@ final class Sampler {
         if (v.rampOutSamples > 0) return sample;
         advanceSamplePos(e, v, inst, sampleLen, v.currentPlaybackRate / n);
         return sample;
+    }
+
+    /** One sub-step of an FM operator (Fm), the common case written out: the
+     *  Hermite over a plain sample, every tap inside it, no crossfade under
+     *  way, no funk window, not ramping out. It is fetchTrackerSampleSub with
+     *  the branches that case never takes left out — the same arithmetic in
+     *  the same order, so the same bits — and anything else goes to that. */
+    static double fetchOperatorSub(Engine e, Voice v, Inst inst, int interpMode, double posOffset,
+                                   int n, boolean last) {
+        if (interpMode == INTERP_DEFAULT && inst.index != 0 && v.rampOutSamples <= 0 &&
+            v.funkXfade == 0 && v.modFunkXfade == 0 && v.modXfade == 0 &&
+            v.funkPos < 0 && v.funkWindow < 0 && !SampleMod.isExtFunkOp(inst.modOpExt) && plainFetchOnly(v, inst)) {
+            int sampleLen = imax(v.activeSampleLength, 1);
+            double pos = posOffset != 0 ? wrapReadPos(v, v.samplePos + posOffset, sampleLen) : v.samplePos;
+            int i0 = iclamp((int) dclamp(pos, -2147483648.0, 2147483647.0), 0, sampleLen - 1);
+            long base = v.activeSamplePtr + i0;
+            if (i0 >= HERMITE_BEHIND && i0 + HERMITE_AHEAD <= sampleLen - 1 &&
+                base + HERMITE_AHEAD <= SAMPLE_BIN_TOTAL - 1 && base + HERMITE_AHEAD < e.samplePoolLen) {
+                byte[] bin = e.sampleBin;
+                int b = (int) base;
+                double[] pcm = e.pcmU8;
+                double acc = hermite4(pcm[bin[b - 1] & 0xff], pcm[bin[b] & 0xff], pcm[bin[b + 1] & 0xff],
+                                      pcm[bin[b + 2] & 0xff], pos - i0);
+                advancePlain(e, v, sampleLen, v.currentPlaybackRate / n);
+                return acc;
+            }
+        }
+        return fetchTrackerSampleSub(e, v, inst, interpMode, posOffset, n, last);
+    }
+
+    /** How high an FM operator's sound reaches, in cycles per sample of its
+     *  own: its loop's steepest step over 2π times its half-range. Negative
+     *  when the operator is not a plainly read cycle and must stay at its
+     *  rack's rate. Read at the trigger. */
+    static double fmOperatorBand(Engine e, Voice v, Inst inst) {
+        int mode = v.activeLoopMode & 3, ls = v.activeSampleLoopStart, le = v.activeSampleLoopEnd;
+        long base = v.activeSamplePtr;
+        if (inst.index == 0 || v.opl != null || v.psg != null || v.formant != null) return -1.0;
+        if (!plainFetchOnly(v, inst) || v.funkPos >= 0 || v.funkWindow >= 0 || SampleMod.isExtFunkOp(inst.modOpExt)) return -1.0;
+        if ((mode != 1 && mode != 2) || ls < 0 || le - ls < 2 || le - ls > FM_BAND_SCAN_MAX) return -1.0;
+        if (le > v.activeSampleLength || v.samplePos < ls) return -1.0;
+        /* A forward loop turns from its last byte to its first; a ping-pong
+         * one turns back on itself, with no step across. */
+        double prev = e.pcmU8[e.poolAt(base + (mode == 1 ? le - 1 : ls))];
+        double lo = prev, hi = prev, step = 0.0;
+        for (int i = ls; i < le; i++) {
+            double x = e.pcmU8[e.poolAt(base + i)];
+            double d = Math.abs(x - prev);
+            if (d > step) step = d;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+            prev = x;
+        }
+        if (!(hi > lo)) return 0.0;
+        return step / (3.141592653589793 * (hi - lo));
     }
 
     static void startFastFade(Engine e, Voice v) {

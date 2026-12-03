@@ -58,6 +58,7 @@ final class Voice {
     double pitchRampTarget;     /* where the running glide heads (§8.8) */
     boolean pitchGlideWhole;    /* this tick's move is a slide: glide the whole tick */
     boolean portaUnderway;      /* the last G step left its target unreached */
+    double fineSlideLag;        /* a fine slide's step not yet heard, note-word units (§8.8) */
     boolean snapPlaybackRate = true;
     boolean forward = true;
     int instrumentId;

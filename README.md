@@ -52,7 +52,7 @@ TaudPlayer p = new TaudPlayer(Files.readAllBytes(path));   // throws TaudExcepti
 p.play();
 float[] block;
 while ((block = p.renderChunk()) != null) {
-    // TaudPlayer.CHUNK (128) frames of interleaved stereo float at 48 kHz
+    // TaudPlayer.CHUNK (512) frames of interleaved stereo float at 48 kHz
 }
 ```
 
@@ -110,7 +110,7 @@ p.setInterrupt(0, (n, arg) -> flashLight(arg));   // null unregisters
 ```
 
 Listeners run on the rendering thread, from inside the render call, once per
-128-frame block the interrupt fired in (2.7 ms at 48 kHz), lowest number first.
+512-frame block the interrupt fired in (10.7 ms at 48 kHz), lowest number first.
 If one interrupt fires twice inside a block you are called once, with the later
 argument. A listener that must not block the audio thread should post the
 event somewhere and return.
@@ -251,13 +251,16 @@ audible.
   among them. The same `FUZZ_*` knobs as the C library's narrow it
   (`FUZZ_INSTS=opl|psg|formant|fm|layered`, `FUZZ_IMIX`, `FUZZ_IMIX_KINDS`,
   `FUZZ_LYRIC`, `FUZZ_IPIT`, `FUZZ_S9`, `FUZZ_CUTS`, `FUZZ_GLIDES`,
-  `FUZZ_REPEAT`, `FUZZ_FIXED`, `FUZZ_WILD`).
+  `FUZZ_REPEAT`, `FUZZ_FIXED`, `FUZZ_ZFADE`, `FUZZ_ROWFX`, `FUZZ_ZONES`,
+  `FUZZ_WILD`).
 
 At the time of writing all of it is bit-identical against Node 26 (V8 14.6)
-and the JS library 5.0.3 (whose engine is the C one, as WebAssembly): the
-eighteen files of the Microtone corpus and demos (every song, whole, in both
-monitor modes — the format-3 demos with their pitch extensions and an FM rack
-at its own rate among them), and hundreds of fuzzed songs.
+and the JS library 5.3.0 (whose engine is the C one, as WebAssembly): the
+nineteen files of the Microtone corpus and demos (every song, whole, in both
+monitor modes — the format-3 demos with their pitch extensions and FM racks
+at their own rate, summed operators and all, among them), and hundreds of
+fuzzed songs, overlapping zones in first-match, round-robin and random modes
+among them.
 
 ## Relationship to the other libraries
 
@@ -271,7 +274,7 @@ diffed when the engine moves. Where C passes a struct by value or a pointer to
 fill, Java copies (`copyFrom`) or passes a small box; where C keeps a voice
 pool, Java lets the collector have the voices, as the JavaScript does.
 
-In step with taudplay 5.0.3 (Microtone.js 5.0.3, engine 02a24a9e89d1). As in
+In step with taudplay 5.3.0 (Microtone.js 5.3.0, engine ab47ac909c4c). As in
 the C library, the engine's chase (`chase.js`) is not ported: seeking is
 `seekCue`, as it is in `TaudRenderer`.
 

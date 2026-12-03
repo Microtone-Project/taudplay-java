@@ -25,6 +25,16 @@ final class FmRig {
     final double[] opGain = new double[FM_MAX_OPERATORS];
     final double[] held = new double[FM_MAX_OPERATORS];
     final double[] dec = new double[FM_DEC_SECTIONS * 2];
+    /* Summed operators (spec §5.5.1): read at the engine's rate and added
+     * after the low-pass (a mask); the shared principal both halves read;
+     * whether that leaves nothing at the rack's rate; the summed half's
+     * value, held a frame; and each summed operator's band, in cycles per
+     * sample of its own. */
+    int summed;
+    int shared;
+    boolean allSummed;
+    double summedHeld;
+    final double[] band = new double[FM_MAX_OPERATORS];
 
     void init(int count) {
         this.count = count;
@@ -39,5 +49,10 @@ final class FmRig {
         java.util.Arrays.fill(opGain, 0);
         java.util.Arrays.fill(held, 0);
         java.util.Arrays.fill(dec, 0);
+        summed = 0;
+        shared = 0;
+        allSummed = false;
+        summedHeld = 0;
+        java.util.Arrays.fill(band, 0);
     }
 }

@@ -33,6 +33,13 @@ final class Inst {
 
     Patch[] extraPatches;       /* null when none */
     int patchCount;
+    int patchMode;              /* PATCH_MODE_*, from the Ixmp entry header */
+
+    /* The Ixmp entry header's mode (§9.10, header byte 3 bits 2…3): what a
+     * trigger does when several patches contain it. */
+    static final int PATCH_MODE_FIRST = 0;
+    static final int PATCH_MODE_ROUND_ROBIN = 1;
+    static final int PATCH_MODE_RANDOM = 2;
 
     Meta meta;                  /* null unless a metainstrument */
     OplPatch opl;               /* null unless a type-8 OPL instrument */
@@ -153,6 +160,7 @@ final class Inst {
             int ver = u8(bytes, off + o);
             int p = o + 31;
             Patch t = new Patch();
+            t.fallback = (ver & 0x40) != 0;
             if ((ver & 0x80) != 0) { /* 'x' block (15 bytes) */
                 if (p + 15 > len) break;
                 t.filterSfMode = (u8(bytes, off + p) & 0x01) != 0;
@@ -219,16 +227,85 @@ final class Inst {
         return patches.toArray(new Patch[0]);
     }
 
-    static Patch resolvePatch(Inst inst, double noteVal, int rowVolume) {
+    static boolean patchContains(Patch p, double noteVal, int rowVolume) {
+        return PitchExt.pitchInRange(noteVal, p.pitchStart, p.dLo, p.pitchEnd, p.dHi) &&
+            rowVolume >= p.volumeStart && rowVolume <= p.volumeEnd;
+    }
+
+    /** A trigger's ALTERNATIVES (§9.11): the ordinary patches that contain it,
+     *  in list order. Returns their count and the first in first[0], the patch
+     *  that keeps their turn; with none, first[0] is the first FALLBACK patch
+     *  that contains it (or null) and the count is 0. */
+    private static int alternatives(Inst inst, double noteVal, int rowVolume, Patch[] first) {
+        Patch fb = null;
+        int n = 0;
+        first[0] = null;
         /* An OPL, PSG or formant instrument has no keyboard map (§7.8, §7.9,
          * §7.6): a list a project carries for one is ignored on every path. */
-        if (inst.extraPatches == null || inst.opl != null || inst.psg != null || inst.formant != null) return null;
+        if (inst.extraPatches == null || inst.opl != null || inst.psg != null || inst.formant != null) return 0;
         for (int i = 0; i < inst.patchCount; i++) {
             Patch p = inst.extraPatches[i];
-            if (PitchExt.pitchInRange(noteVal, p.pitchStart, p.dLo, p.pitchEnd, p.dHi) &&
-                rowVolume >= p.volumeStart && rowVolume <= p.volumeEnd) return p;
+            if (!patchContains(p, noteVal, rowVolume)) continue;
+            if (p.fallback) { if (fb == null) fb = p; continue; }
+            if (n == 0) {
+                first[0] = p;
+                /* First match needs no count: the first is the answer. */
+                if (inst.patchMode == PATCH_MODE_FIRST) return 1;
+            }
+            n++;
         }
-        return null;
+        if (n == 0) first[0] = fb;
+        return n;
+    }
+
+    /** Alternative number k (0-based) of a trigger whose first is `first`. */
+    private static Patch alternativeAt(Inst inst, Patch first, double noteVal, int rowVolume, int k) {
+        for (int i = first.index; i < inst.patchCount; i++) {
+            Patch p = inst.extraPatches[i];
+            if (!p.fallback && patchContains(p, noteVal, rowVolume) && k-- == 0) return p;
+        }
+        return first;   /* not reached */
+    }
+
+    /** The patch a trigger at (noteVal, rowVolume) would sound NOW, without
+     *  taking its turn: what every probe asks (the duplicate check, strict
+     *  layers, an instrument re-bound under a sounding note). The trigger
+     *  itself is takePatch. */
+    static Patch resolvePatch(Inst inst, double noteVal, int rowVolume) {
+        Patch[] first = new Patch[1];
+        int n = alternatives(inst, noteVal, rowVolume, first);
+        if (n <= 1) return first[0];
+        return alternativeAt(inst, first[0], noteVal, rowVolume, (int) (first[0].turn % n));
+    }
+
+    /** The patch a trigger sounds, taking its turn (§9.11): round robin moves
+     *  the turn on to the next alternative; random draws the next turn from
+     *  the engine's own source, among the alternatives other than this one. */
+    static Patch takePatch(Engine e, Inst inst, double noteVal, int rowVolume) {
+        Patch[] first = new Patch[1];
+        int n = alternatives(inst, noteVal, rowVolume, first);
+        if (n <= 1) return first[0];
+        Patch f = first[0];
+        int k = (int) (f.turn % n);
+        if (inst.patchMode == PATCH_MODE_ROUND_ROBIN) {
+            f.turn = (k + 1) % n;
+        } else {
+            int r = (int) Math.floor(e.random() * (n - 1));
+            if (r > n - 2) r = n - 2;
+            f.turn = r < k ? r : r + 1;
+        }
+        return alternativeAt(inst, f, noteVal, rowVolume, k);
+    }
+
+    /** Every turn back to its start (§9.11): the first alternative in round
+     *  robin, a fresh draw in random — so the first note of a playback is
+     *  random too. */
+    static void resetPatchTurns(Engine e, Inst inst) {
+        if (inst.extraPatches == null) return;
+        for (int i = 0; i < inst.patchCount; i++) {
+            inst.extraPatches[i].turn = inst.patchMode == PATCH_MODE_RANDOM
+                ? (long) Math.floor(e.random() * 4294967296.0) : 0;
+        }
     }
 
     /** All meta layers whose rectangle contains the trigger, in record order.

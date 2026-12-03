@@ -72,6 +72,30 @@ final class Envelope {
 
     static void forceKeyLift(Voice v) { jumpToSustainEnd(v); }
 
+    /** A ONE-SHOT sample (loop mode 3) plays to its end whatever the key does
+     *  (engine spec §8.2): a key-off — the pattern's, a delayed one, S $Dxny's
+     *  key-off and release actions, a New Note Action's note-off, a layer
+     *  parent's — passes it by, so neither its envelopes nor its fadeout
+     *  release. A note cut, a note fade and a duplicate check still end it.
+     *  Only a voice playing a sample of its own: a chip or formant voice, an
+     *  FM rack and a layered parent take their key-offs as before. */
+    static boolean playsThroughKeyOff(Engine e, Voice v) {
+        return (v.activeLoopMode & 3) == 3 && v.opl == null && v.psg == null &&
+               v.formant == null && v.fmRig == null && !v.fmOperator &&
+               !e.instruments[v.instrumentId].isMeta();
+    }
+
+    /** A key-off reaching voice v: released (and the sustain lifted as its
+     *  instrument's NNA byte says, or always when `force`), unless it plays
+     *  through. Returns whether it was released. */
+    static boolean keyOff(Engine e, Voice v, boolean force) {
+        if (playsThroughKeyOff(e, v)) return false;
+        v.keyOff = true;
+        if (force) forceKeyLift(v);
+        else applyKeyLift(v, e.instruments[v.instrumentId]);
+        return true;
+    }
+
     /** Volume + pan envelope advance (once per tick). */
     static void advanceEnvelope(Engine e, Voice v, double tickSec) {
         EnvPoint[] volEnv = v.activeVolEnv;

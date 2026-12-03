@@ -30,6 +30,14 @@ final class Patch {
     boolean hasChanBlock;
     int chanCount = 1, chanMode = C.CHAN_MODE_DISCRETE, chanFlags, chanPtrCount;
     final long[] chanPtrs = new long[15];
+    /* Version byte bit 6 (§9.11): a FALLBACK patch, which a trigger reaches
+     * only when no ordinary patch contains it. */
+    boolean fallback;
+    /* Whose turn it is among the alternatives this patch heads (§9.11 "Round
+     * robin and random"): kept by the FIRST of a trigger's alternatives.
+     * Engine state, not file data: Inst.resetPatchTurns sets it. A uint32_t
+     * in the C, so a long here. */
+    long turn;
 
     boolean isStereo() { return hasChanBlock && chanCount == 2 && chanPtrCount >= 1; }
 

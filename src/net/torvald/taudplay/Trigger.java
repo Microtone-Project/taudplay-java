@@ -171,12 +171,19 @@ final class Trigger {
             (v.fmOperator && v.fmParent != null && v.fmParent.rampOutSamples > 0);
     }
 
-    /** Cap the pool at MAX_BG_VOICES SOUNDING voices (trigger.js
-     *  capBackgroundVoices): the evicted voice is ramped out, not dropped; a
-     *  hard drop only past twice the cap. */
+    /** Cap the pool at MAX_BG_VOICES sounding NOTES (the player keeps the
+     *  engine's default polyphony limit): a ghost, a layer child — and an FM
+     *  rack, which is one note however many operators it has. An operator is
+     *  an operand of the note it shapes, not a note (spec §5.5.1, "Cost"): it
+     *  does not count, and it goes when its rack goes. The evicted voice is
+     *  ramped out, not dropped; a hard drop only past twice the cap. */
     static void capBackgroundVoices(Engine e) {
-        int live = 0;
-        for (int i = 0; i < e.bgCount; i++) if (!bgLeaving(e.bg[i])) live++;
+        int live = 0, held = 0;
+        for (int i = 0; i < e.bgCount; i++) {
+            if (e.bg[i].fmOperator) continue;
+            held++;
+            if (!bgLeaving(e.bg[i])) live++;
+        }
         while (live > MAX_BG_VOICES) {
             int idx = -1;
             for (int i = 0; i < e.bgCount; i++) {
@@ -184,28 +191,16 @@ final class Trigger {
                 if (!bgLeaving(v) && !v.isLayerChild && !v.fmOperator) { idx = i; break; }
             }
             if (idx < 0) for (int i = 0; i < e.bgCount; i++) if (!bgLeaving(e.bg[i]) && !e.bg[i].fmOperator) { idx = i; break; }
-            if (idx < 0) for (int i = 0; i < e.bgCount; i++) if (!bgLeaving(e.bg[i])) { idx = i; break; }
-            Voice culled = e.bg[idx];
-            if (culled.fmOperator) {
-                dropBackgroundVoice(e, idx);
-                live--;
-                continue;
-            }
-            Sampler.startCutRamp(e, culled);
+            /* A ghosted rack's operands follow its carrier's ramp (bgLeaving). */
+            Sampler.startCutRamp(e, e.bg[idx]);
             live--;
-            if (culled.fmRig != null) {
-                for (int i = 0; i < e.bgCount; i++) {
-                    Voice bg = e.bg[i];
-                    if (bg.fmOperator && bg.fmParent == culled && bg.active) live--;
-                }
-            }
         }
-        while (e.bgCount > 2 * MAX_BG_VOICES) {
+        while (held > 2 * MAX_BG_VOICES) {
             int idx = -1;
             for (int i = 0; i < e.bgCount; i++) if (!e.bg[i].isLayerChild && !e.bg[i].fmOperator) { idx = i; break; }
             if (idx < 0) for (int i = 0; i < e.bgCount; i++) if (!e.bg[i].fmOperator) { idx = i; break; }
-            if (idx < 0) idx = 0;
             dropBackgroundVoice(e, idx);
+            held--;
         }
     }
 
@@ -221,7 +216,7 @@ final class Trigger {
             switch (nna) {
             case 0:
             case 4:
-                if (!bg.keyOff) { bg.keyOff = true; Envelope.applyKeyLift(bg, e.instruments[bg.instrumentId]); }
+                if (!bg.keyOff) Envelope.keyOff(e, bg, false);
                 break;
             case 1: Sampler.startCutRamp(e, bg); break; /* ramped out, as layer 0's ghost is */
             case 3: bg.noteFading = true; break;
@@ -463,6 +458,8 @@ final class Trigger {
             rig.voices[k] = op;
             e.bgPush(op);
         }
+        if ((meta.flags & META_FM_RANDOM_PHASE) != 0) Fm.randomPhase(e, rig, noteVal);
+        Fm.chooseSummed(e, rig);
         capBackgroundVoices(e);
     }
 
@@ -495,7 +492,8 @@ final class Trigger {
         if (volOverride >= 0) seedVolForLookup = narrowVolAxis(e, volOverride);
         else if (instId != 0) seedVolForLookup = rowVolumeFromDefault(inst, null, 0x3f);
         else seedVolForLookup = narrowVolAxis(e, voice.noteVolume);
-        Patch patch = Inst.resolvePatch(inst, noteVal, seedVolForLookup);
+        /* The trigger takes its turn among the patches that contain it (§9.11). */
+        Patch patch = Inst.takePatch(e, e.instruments[voice.instrumentId], noteVal, seedVolForLookup);
         applyActiveSample(voice, inst, patch);
         /* A formant instrument sung from a chip instrument (§7.6) takes the
          * chip's C2SPD where its sample's rate would be: the pitch is the chip's. */
@@ -503,6 +501,7 @@ final class Trigger {
         if (formantChip != null) voice.activeSamplingRate = Formant.chipRate(formantChip);
         voice.tonePortaTarget = -1;
         voice.portaUnderway = false;
+        voice.fineSlideLag = 0.0;
         voice.samplePos = voice.activeSamplePlayStart;
         voice.forward = true;
         voice.active = true;
@@ -918,8 +917,7 @@ final class Trigger {
         if (nna == 1) {
             Sampler.startCutRamp(e, bg);
         } else if (nna == 0 || nna == 4) {
-            bg.keyOff = true;
-            Envelope.applyKeyLift(bg, e.instruments[bg.instrumentId]);
+            Envelope.keyOff(e, bg, false);
         } else if (nna == 3) {
             bg.noteFading = true;
         }
@@ -999,10 +997,7 @@ final class Trigger {
         case 1:
             for (int i = 0; i < e.bgCount; i++) {
                 Voice bg = e.bg[i];
-                if (bg.sourceChannel == channel) {
-                    bg.keyOff = true;
-                    Envelope.applyKeyLift(bg, e.instruments[bg.instrumentId]);
-                }
+                if (bg.sourceChannel == channel) Envelope.keyOff(e, bg, false);
             }
             break;
         case 2:
@@ -1052,9 +1047,13 @@ final class Trigger {
         }
     }
 
+    private static boolean zSlides(int op, int arg) {
+        /* Z $Exxx is the fadeout, not a slide (Effects OP_Z). */
+        return op == OP_Z && (arg & 0xfff) != 0 && (arg & 0xf000) != 0xe000;
+    }
+
     private static boolean rowSlidesSpatially(Cell row) {
-        return (row.effect == OP_Z && (row.effectArg & 0xfff) != 0) ||
-               (row.effect2 == OP_Z && (row.effectArg2 & 0xfff) != 0);
+        return zSlides(row.effect, row.effectArg) || zSlides(row.effect2, row.effectArg2);
     }
 
     static void applyPanColumnWide(Engine e, Voice v, Cell row) {

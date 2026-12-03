@@ -172,23 +172,8 @@ final class Tables {
 
     static void buildTables(Engine e) {
         final double pi = 3.141592653589793;
-        double winFreq = pi / SINC_WIDTH / SINC_PRECISION;
         double rate = e.rate;
         double aBase, bBase;
-
-        e.sincTable[0] = 1.0;
-        for (int i = 1; i < SINC_TABLE_SIZE; i++) {
-            double t = (i * pi) / SINC_PRECISION;
-            double win = 0.5 + 0.5 * JsMath.cos(winFreq * i);
-            e.sincTable[i] = (JsMath.sin(t) / t) * win;
-        }
-        e.sincTable[SINC_TABLE_SIZE] = 0.0;
-        /* Tap j of phase p sits |j·SINC_PRECISION − p| table steps from the centre. */
-        for (int i = 0; i < SINC_PRECISION; i++) {
-            for (int j = 1 - SINC_WIDTH; j <= SINC_WIDTH; j++) {
-                e.sincPhase[i * SINC_TAPS + (j + SINC_WIDTH - 1)] = e.sincTable[Math.abs(j * SINC_PRECISION - i)];
-            }
-        }
 
         for (int i = 0; i < 256; i++) e.pcmU8[i] = (i - 127.5) / 127.5;
 
