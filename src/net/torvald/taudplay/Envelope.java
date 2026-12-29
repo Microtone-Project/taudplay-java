@@ -85,16 +85,50 @@ final class Envelope {
                !e.instruments[v.instrumentId].isMeta();
     }
 
-    /** A key-off reaching voice v: released (and the sustain lifted as its
-     *  instrument's NNA byte says, or always when `force`), unless it plays
-     *  through. Returns whether it was released. */
+    /** A key-off reaching voice v: held while the lane's sustain pedal is down
+     *  (Control), else keyOffNow. Returns whether it was released. */
     static boolean keyOff(Engine e, Voice v, boolean force) {
+        if (Control.hold(e, v, force)) return false;
+        return keyOffNow(e, v, force);
+    }
+
+    /** …past the pedal: released (and the sustain lifted as its instrument's
+     *  NNA byte says, or always when `force`), unless it plays through. */
+    static boolean keyOffNow(Engine e, Voice v, boolean force) {
+        /* A key-off lets the note go — one that plays through it too (§9.22). */
+        if (v.relArmed) Release.fire(e, v);
         if (playsThroughKeyOff(e, v)) return false;
         v.keyOff = true;
         if (force) forceKeyLift(v);
         else applyKeyLift(v, e.instruments[v.instrumentId]);
         return true;
     }
+
+    /** Whether a wrap ending on node `end` turns the playhead round now: on the
+     *  tick after it came to a node at the wrap's end OR PAST IT — a note let
+     *  go behind its regular loop goes back into it — and only then, so one let
+     *  go between two such nodes runs on to the next first (IT_MUSIC.ASM
+     *  UpdateEnvelope). */
+    private static boolean envTurns(int idx, int end, double timeSec, double tickSec) {
+        return idx >= end && timeSec < tickSec;
+    }
+
+    /** Whether voice v fades out now. A note fade always does; a key-off does
+     *  at once, unless the instrument's fade-out WAITS (byte 173 bit 5), which
+     *  is Impulse Tracker's rule (IT_MUSIC.ASM UpdateVolumeEnvelope): then a
+     *  volume envelope that runs, and has no regular loop to go round for ever,
+     *  is played to its last node first, and there the note fades whether or
+     *  not it was let go. Read from where the envelope stands, so one put back
+     *  stops the fade. */
+    static boolean fading(Voice v) {
+        if (v.noteFading) return true;
+        if (!v.fadeWaits || !v.hasVolEnv || !v.volEnvOn || ((v.activeVolEnvLoop >> 5) & 1) != 0) return v.keyOff;
+        if (!v.keyOff && ((v.activeVolEnvSustain >> 5) & 1) != 0) return false;
+        return v.envIndex >= MAX_IDX || offsetOf(v.activeVolEnv, v.envIndex) == 0.0;
+    }
+
+    /** How long node i lasts, seconds. */
+    private static double offsetOf(EnvPoint[] env, int i) { return Tables.minifloatToDouble(node(env, i).offset); }
 
     /** Volume + pan envelope advance (once per tick). */
     static void advanceEnvelope(Engine e, Voice v, double tickSec) {
@@ -104,12 +138,13 @@ final class Envelope {
             int wStart = resolveEnvWrapStart(v.activeVolEnvLoop, v.activeVolEnvSustain, v.keyOff);
             int wEnd = resolveEnvWrapEnd(v.activeVolEnvLoop, v.activeVolEnvSustain, v.keyOff);
             boolean wrapping = wStart >= 0;
+            v.envVolWas = v.envVolume;
 
-            if (wrapping && v.envIndex == wEnd && wStart == wEnd) {
-                v.envVolume = volOf(v, node(volEnv, v.envIndex).value);
-            } else if (wrapping && v.envIndex == wEnd) {
-                v.envTimeSec = 0.0;
-                v.envIndex = wStart;
+            if (wrapping && envTurns(v.envIndex, wEnd, v.envTimeSec, tickSec)) {
+                if (v.envIndex != wStart) {     /* (a wrap onto itself holds) */
+                    v.envTimeSec = 0.0;
+                    v.envIndex = wStart;
+                }
                 v.envVolume = volOf(v, node(volEnv, v.envIndex).value);
             } else if (v.envIndex >= MAX_IDX) {
                 int vEnd = node(volEnv, MAX_IDX).value;
@@ -125,8 +160,7 @@ final class Envelope {
                     v.envTimeSec += tickSec;
                     if (v.envTimeSec >= vOffset) {
                         v.envTimeSec -= vOffset;
-                        int nextIdx = wrapping && v.envIndex == wEnd ? wStart : imin(v.envIndex + 1, MAX_IDX);
-                        v.envIndex = nextIdx;
+                        v.envIndex = imin(v.envIndex + 1, MAX_IDX);
                         v.envVolume = volOf(v, node(volEnv, v.envIndex).value);
                     } else {
                         double cur = volOf(v, vCurValue);
@@ -138,16 +172,17 @@ final class Envelope {
         }
 
         if (!v.hasPanEnv || !v.panEnvOn) return;
+        v.envPanWas = v.envPan;
         EnvPoint[] panEnv = v.activePanEnv;
         int pStart = resolveEnvWrapStart(v.activePanEnvLoop, v.activePanEnvSustain, v.keyOff);
         int pEnd = resolveEnvWrapEnd(v.activePanEnvLoop, v.activePanEnvSustain, v.keyOff);
         boolean pWrapping = pStart >= 0;
 
-        if (pWrapping && v.envPanIndex == pEnd && pStart == pEnd) {
-            v.envPan = node(panEnv, v.envPanIndex).value / 255.0;
-        } else if (pWrapping && v.envPanIndex == pEnd) {
-            v.envPanTimeSec = 0.0;
-            v.envPanIndex = pStart;
+        if (pWrapping && envTurns(v.envPanIndex, pEnd, v.envPanTimeSec, tickSec)) {
+            if (v.envPanIndex != pStart) {
+                v.envPanTimeSec = 0.0;
+                v.envPanIndex = pStart;
+            }
             v.envPan = node(panEnv, v.envPanIndex).value / 255.0;
         } else if (v.envPanIndex >= MAX_IDX) {
             v.envPan = node(panEnv, MAX_IDX).value / 255.0;
@@ -159,7 +194,7 @@ final class Envelope {
                 v.envPanTimeSec += tickSec;
                 if (v.envPanTimeSec >= pOffset) {
                     v.envPanTimeSec -= pOffset;
-                    v.envPanIndex = pWrapping && v.envPanIndex == pEnd ? pStart : imin(v.envPanIndex + 1, MAX_IDX);
+                    v.envPanIndex = imin(v.envPanIndex + 1, MAX_IDX);
                     v.envPan = node(panEnv, v.envPanIndex).value / 255.0;
                 } else {
                     double cur = node(panEnv, v.envPanIndex).value / 255.0;
@@ -177,19 +212,14 @@ final class Envelope {
         int susEnd = resolveEnvWrapEnd(loopWord, susWord, keyOff);
         boolean susOn = susStart >= 0;
         int idx = box.idx;
-        if (susOn && idx == susEnd && susStart == susEnd) {
+        if (susOn && envTurns(idx, susEnd, box.time, tickSec)) {
+            if (idx != susStart) { box.time = 0.0; idx = susStart; box.idx = idx; }
             return node(env, idx).value / 255.0;
-        } else if (susOn && idx == susEnd) {
-            box.time = 0.0;
-            idx = susStart;
-            box.idx = idx;
-            return node(env, idx).value / 255.0;
-        } else if (idx >= MAX_IDX) {
-            return node(env, MAX_IDX).value / 255.0;
         }
-        while (idx < MAX_IDX && !(susOn && idx == susEnd) && Tables.minifloatToDouble(node(env, idx).offset) == 0.0) idx++;
-        if (susOn && idx == susEnd) {
-            if (susStart != susEnd) { box.time = 0.0; idx = susStart; }
+        if (idx >= MAX_IDX) return node(env, MAX_IDX).value / 255.0;
+        while (idx < MAX_IDX && !(susOn && idx >= susEnd) && offsetOf(env, idx) == 0.0) idx++;
+        if (susOn && idx >= susEnd && (idx != box.idx || offsetOf(env, idx) == 0.0)) {
+            if (idx != susStart) { box.time = 0.0; idx = susStart; }
             box.idx = idx;
             return node(env, idx).value / 255.0;
         }
@@ -217,6 +247,7 @@ final class Envelope {
 
     static void advancePitchEnvelope(Engine e, Voice v, double tickSec) {
         if (!v.hasPitchEnv || !v.pitchEnvOn) return;
+        v.envPitchWas = v.envPitchValue;
         PfBox box = e.pfBox;
         box.idx = v.envPitchIndex;
         box.time = v.envPitchTimeSec;
@@ -228,6 +259,7 @@ final class Envelope {
 
     static void advanceFilterEnvelope(Engine e, Voice v, double tickSec) {
         if (!v.hasFilterEnv || !v.filterEnvOn) return;
+        v.envFilterWas = v.envFilterValue;
         PfBox box = e.pfBox;
         box.idx = v.envFilterIndex;
         box.time = v.envFilterTimeSec;
@@ -237,14 +269,135 @@ final class Envelope {
         v.envFilterTimeSec = box.time;
     }
 
+    /** Where an envelope stands, in seconds from its first node (Z $DFxx). */
+    static double elapsed(EnvPoint[] env, int idx, double timeSec) {
+        for (int i = 0; i < idx && i < MAX_IDX; i++) timeSec += offsetOf(env, i);
+        return timeSec;
+    }
+
+    /** A playhead put at such a time, straight through, whatever loops it has. */
+    private static void seat(EnvPoint[] env, double sec, PfBox box) {
+        int i = 0;
+        while (i < MAX_IDX) {
+            double span = offsetOf(env, i);
+            if (span == 0.0) { sec = 0.0; break; }      /* the last node: it stays there */
+            if (sec < span) break;
+            sec -= span;
+            i++;
+        }
+        box.idx = i;
+        box.time = i < MAX_IDX ? sec : 0.0;
+    }
+
+    /** The level between node idx and the next, timeSec into it. */
+    private static double between(EnvPoint[] env, int idx, double timeSec) {
+        double span = offsetOf(env, idx), cur = node(env, idx).value;
+        if (idx >= MAX_IDX || span == 0.0) return cur;
+        return cur + (node(env, idx + 1).value - cur) * (timeSec / span);
+    }
+
+    /** A voice's envelopes — volume, pan, pitch, filter — each at its time,
+     *  their values with them. */
+    static void seek(Engine e, Voice v, double[] sec) {
+        PfBox box = e.pfBox;
+        seat(v.activeVolEnv, sec[0], box);
+        v.envIndex = box.idx; v.envTimeSec = box.time;
+        v.envVolume = dclamp(between(v.activeVolEnv, v.envIndex, v.envTimeSec) / (double) v.activeVolEnvMax, 0.0, 1.0);
+        v.envVolMix = v.envVolume;
+        v.envVolStep = 0.0;
+        seat(v.activePanEnv, sec[1], box);
+        v.envPanIndex = box.idx; v.envPanTimeSec = box.time;
+        v.envPan = between(v.activePanEnv, v.envPanIndex, v.envPanTimeSec) / 255.0;
+        if (v.hasPitchEnv) {
+            seat(v.activePitchEnv, sec[2], box);
+            v.envPitchIndex = box.idx; v.envPitchTimeSec = box.time;
+            v.envPitchValue = between(v.activePitchEnv, v.envPitchIndex, v.envPitchTimeSec) / 255.0;
+        }
+        if (v.hasFilterEnv) {
+            seat(v.activeFilterEnv, sec[3], box);
+            v.envFilterIndex = box.idx; v.envFilterTimeSec = box.time;
+            v.envFilterValue = between(v.activeFilterEnv, v.envFilterIndex, v.envFilterTimeSec) / 255.0;
+        }
+    }
+
+    /** The node an envelope ends on when nothing holds it. The volume and pan
+     *  walker freezes on the first node without a duration (§7.2); the pitch
+     *  and filter walker skips those (§7.3), so its last comes after the last
+     *  that has one. */
+    private static int lastNode(EnvPoint[] env, boolean skips) {
+        int i;
+        if (skips) {
+            for (i = MAX_IDX; i > 0; i--) if (offsetOf(env, i - 1) != 0.0) break;
+        } else {
+            for (i = 0; i < MAX_IDX; i++) if (offsetOf(env, i) == 0.0) break;
+        }
+        return i;
+    }
+
+    /** In place()'s node list: leave the envelope where it stands. */
+    static final int LEAVE = 0xff;
+
+    /** `/` (note effects "/ $vvpp"): the playheads put on nodes — volume, pan,
+     *  pitch, filter — one past an envelope's end on its last. Only the
+     *  envelopes the voice has are moved, and where of pitch and filter it has
+     *  the one alone, that takes the pitch's node, or the filter's where the
+     *  pitch's is LEAVE. The key, the fade and the wraps are as they were: from
+     *  the node on the envelope runs by its own rules.
+     *
+     *  What an envelope gave on the tick before is the node's too, so S $77…$7E
+     *  in the row's other slot stop it there, or let a stopped one go on from
+     *  there. */
+    static void place(Engine e, Voice v, int[] node) {
+        int pitch = node[2], filter = node[3];
+        if (!(v.hasPitchEnv && v.hasFilterEnv)) pitch = filter = pitch != LEAVE ? pitch : filter;
+        if (v.hasVolEnv && node[0] != LEAVE) {
+            double tick = e.rate * 2.5 / e.bpm;
+            v.envIndex = imin(node[0], lastNode(v.activeVolEnv, false));
+            v.envTimeSec = 0.0;
+            v.envVolume = v.envVolWas = volOf(v, node(v.activeVolEnv, v.envIndex).value);
+            /* A note that sounds glides to the node's level over the tick, as
+             * it does between any two ticks' (§10.2); one struck on this row
+             * begins there. */
+            if (v.snapMixVolume) v.envVolMix = v.envVolume;
+            v.envVolStep = tick > 0.0 ? (v.envVolume - v.envVolMix) / tick : 0.0;
+        }
+        if (v.hasPanEnv && node[1] != LEAVE) {
+            v.envPanIndex = imin(node[1], lastNode(v.activePanEnv, false));
+            v.envPanTimeSec = 0.0;
+            v.envPan = v.envPanWas = node(v.activePanEnv, v.envPanIndex).value / 255.0;
+        }
+        if (v.hasPitchEnv && pitch != LEAVE) {
+            v.envPitchIndex = imin(pitch, lastNode(v.activePitchEnv, true));
+            v.envPitchTimeSec = 0.0;
+            v.envPitchValue = v.envPitchWas = node(v.activePitchEnv, v.envPitchIndex).value / 255.0;
+        }
+        if (v.hasFilterEnv && filter != LEAVE) {
+            v.envFilterIndex = imin(filter, lastNode(v.activeFilterEnv, true));
+            v.envFilterTimeSec = 0.0;
+            v.envFilterValue = v.envFilterWas = node(v.activeFilterEnv, v.envFilterIndex).value / 255.0;
+        }
+    }
+
     /** IT-style auto-vibrato: a 4096-TET pitch delta for this tick. */
     static int advanceAutoVibrato(Engine e, Voice v) {
         int depth0 = v.activeVibratoDepth;
-        if (depth0 == 0 || v.activeVibratoSpeed == 0) return 0;
+        /* A controller's vibrato (Control) rides the instrument's own LFO, and
+         * its depth past any sweep; an instrument with none turns at the
+         * route's rate. */
+        if (depth0 == 0 || v.activeVibratoSpeed == 0) {
+            if (!v.ctlOn || v.ctlVibrato == 0.0) return 0;
+            double steps = v.ctlVibratoHz * AUTOVIB_PHASE_STEPS * 2.5 / e.bpm;
+            v.autoVibPhase = (v.autoVibPhase + (int) js_round(steps)) & (AUTOVIB_PHASE_STEPS - 1);
+            int raw = Tables.lfoSample(e, v.autoVibPhase >> 2, v.activeVibratoWaveform, v.autoVibSmooth);
+            return (int) js_round(raw * v.ctlVibrato / 127.0);
+        }
 
         int ftSweep = v.activeVibratoSweep;
         int itRate = v.activeVibratoRate;
-        long t = v.autoVibTicksSinceTrigger;
+        /* The ramp and the phase move on, then are read, from the note's first
+         * tick: Impulse Tracker's order (UpdateVibrato) and FastTracker 2's. */
+        long t = ++v.autoVibTicksSinceTrigger;
+        v.autoVibPhase = (v.autoVibPhase + v.activeVibratoSpeed) & (AUTOVIB_PHASE_STEPS - 1);
         int rampDepth;
         if (ftSweep != 0) {
             long q = ((long) depth0 * t) / ftSweep;
@@ -255,13 +408,10 @@ final class Envelope {
         } else {
             rampDepth = depth0;
         }
-        v.autoVibTicksSinceTrigger++;
-
-        int wave = v.activeVibratoWaveform;
-        int pos = v.autoVibPhase >> 2;
-        int rawSample = wave == 4 ? -Tables.lfoSample(e, pos, 1) : Tables.lfoSample(e, pos, wave & 3);
+        /* The waveform is LFO_WAVE_*, + LFO_WAVE_HALF. */
+        int rawSample = Tables.lfoSample(e, v.autoVibPhase >> 2, v.activeVibratoWaveform, v.autoVibSmooth);
         int pitchDelta = (rawSample * rampDepth * AUTOVIB_DEPTH_MUL) >> AUTOVIB_DEPTH_SHIFT;
-        v.autoVibPhase = (v.autoVibPhase + v.activeVibratoSpeed) & (AUTOVIB_PHASE_STEPS - 1);
+        if (v.ctlOn && v.ctlVibrato != 0.0) pitchDelta += (int) js_round(rawSample * v.ctlVibrato / 127.0);
         return pitchDelta;
     }
 }

@@ -22,7 +22,7 @@ final class Engine {
 
     /* The sample pool, BORROWED from the parsed document and trimmed to its
      * last non-zero byte: a read at or past samplePoolLen is 0, which is
-     * exactly what the untrimmed 8 MB pool holds there. */
+     * exactly what the untrimmed pool holds there. */
     byte[] sampleBin = new byte[0];
     int samplePoolLen;
     final Inst[] instruments = new Inst[NUM_INST_SLOTS];
@@ -80,6 +80,7 @@ final class Engine {
 
     Voice[] bg = new Voice[128];
     int bgCount;
+    int noteSerial;             /* the last note any lane struck (Voice.noteSerial) */
 
     /* Dither (pcm32fToPcm8). */
     int xorshift = TE_XORSHIFT_SEED;
@@ -107,9 +108,25 @@ final class Engine {
     /* The `IPit` entries (§9.18), by instrument slot; null = no section. An
      * entry is applied to its instrument whenever either is (re)loaded. */
     PitchExt[] pitchExt;
+    /* The `ILup` entries (§9.23), attached to their records and patches by Loops.apply. */
+    Loops.List[] loopLists = new Loops.List[0];
+    /* The release triggers (§9.22) by instrument, null = none: Release.set. */
+    final Release.Entry[] release = new Release.Entry[1024];
+    /* The `IMod` entries (§9.25) by instrument, null = none: Control.set. */
+    final Control.Mod[] instMod = new Control.Mod[1024];
+    /* A release starts inside the voice loops (Release.fire): the polyphony cap
+     * it would run is put off to the next tick. */
+    boolean releaseCapHold, releaseCapDue;
+    /* The effectors (§9.26) and the lanes they play on: null while the project
+     * has none, and every hook is that one test (Effector). */
+    Effector fx;
     Object imixRenderer;
     final Imix.Bus[] imixRoutes = new Imix.Bus[IMX_ROUTE_SLOTS];
-    Imix.Bus[] imixList = new Imix.Bus[8];      /* ascending by slot */
+    /* The layer buses (§12.4 Routing), by layer slot: one per outlet; null = none. */
+    final Imix.Bus[][] imixLayerRoutes = new Imix.Bus[IMX_ROUTE_SLOTS][];
+    int imixStruckPending;      /* voices with imixStruck set */
+    int harmEpochNext;          /* the last epoch a bus's harmonic filter was given */
+    Imix.Bus[] imixList = new Imix.Bus[8];      /* the layer buses, then ascending by slot */
     int imixCount;
     final boolean[] imixTrig = new boolean[IMX_ROUTE_SLOTS];  /* a note started on the slot since its bus last ran */
     /* The frame accumulators the buses join (mixAccL/R): a span's frames are
@@ -368,6 +385,7 @@ final class Engine {
         /* Mode 3 is reserved (§9.10) and plays as first match. */
         inst.patchMode = mode == Inst.PATCH_MODE_ROUND_ROBIN || mode == Inst.PATCH_MODE_RANDOM ? mode : Inst.PATCH_MODE_FIRST;
         PitchExt.apply(this, inst);
+        Loops.apply(this, inst);
         Inst.resetPatchTurns(this, inst);
     }
 
@@ -475,7 +493,20 @@ final class Engine {
         pendingInterrupts = 0;
         java.util.Arrays.fill(interruptArgs, 0);
         /* A play starts AT its levels: nothing glides in from the last one. */
-        for (int i = 0; i < MAX_VOICES; i++) { voices[i].active = false; voices[i].faderCur = Double.NaN; }
+        for (int i = 0; i < MAX_VOICES; i++) {
+            Voice v = voices[i];
+            v.active = false;
+            v.ranOut = false;
+            v.faderCur = Double.NaN;
+            v.relArmed = false;
+            /* Q's countdown and the tremor's place, which no note resets. */
+            v.retrigCounter = 0;
+            v.retrigLoad = false;
+            v.cellTick = 0;
+            v.tremorPhaseOn = true;
+            v.tremorTickInPhase = 0;
+        }
+        releaseCapDue = false;
         gvolGlide.cur = Double.NaN;
         mvolGlide.cur = Double.NaN;
         masterGlide.cur = Double.NaN;
@@ -531,6 +562,8 @@ final class Engine {
     void play() { isPlaying = true; }
 
     void silenceSongVoices(boolean ramp) {
+        Release.disarmAll(this);
+        if (fx != null) fx.silence();
         for (int i = 0; i < MAX_VOICES; i++) {
             Voice v = voices[i];
             if (!v.active) continue;
@@ -615,7 +648,7 @@ final class Engine {
         Formant.tablesInit(formantTables, rate);
 
         for (int i = 0; i < NUM_INST_SLOTS; i++) instruments[i] = new Inst(i);
-        for (int i = 0; i < MAX_VOICES; i++) voices[i] = new Voice();
+        for (int i = 0; i < MAX_VOICES; i++) { voices[i] = new Voice(); voices[i].lane = i; }
         masteringParams.setDefault();
     }
 }

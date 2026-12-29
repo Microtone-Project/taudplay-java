@@ -193,38 +193,81 @@ final class Tables {
 
     static int advanceLfoPhase(int pos, int speed) { return (pos + speed) % LFO_PHASE_STEPS; }
 
-    static int lfoSample(Engine e, int pos, int wave) {
+    private static int lfoRandomByte(Engine e) { return ((int) (e.random() * 256) & 0xff) - 0x80; }
+
+    /** One LFO's smooth random (LFO_WAVE_SMOOTH_RANDOM, spec §6.2): a fresh
+     *  target each half cycle, eased into from the value last read. All zero =
+     *  fresh: the next read sets out from the middle line. */
+    static final class SmoothRandom {
+        int half;       /* the half cycle last read, plus one; 0 = none yet */
+        int from, to;   /* where this half cycle set out from, and where it heads */
+        int last;       /* the value last read */
+
+        void clear() { half = 0; from = 0; to = 0; last = 0; }
+        void copyFrom(SmoothRandom o) { half = o.half; from = o.from; to = o.to; last = o.last; }
+    }
+
+    /** Smooth random at table entry `idx` (spec §6.2): each half cycle (32
+     *  entries) heads for a fresh random target, setting out from the value
+     *  last read and eased by a half cosine — the sine table read a quarter
+     *  cycle on — so it neither jumps nor turns a corner. A target is drawn
+     *  only where the half cycle changes, or on the first read after a reset. */
+    private static int lfoSmoothRandom(Engine e, int idx, SmoothRandom s) {
+        int half = (idx >> 5) + 1;
+        if (s.half != half) {
+            s.from = s.last;
+            s.to = lfoRandomByte(e);
+            s.half = half;
+        }
+        s.last = s.from + ((s.to - s.from) * (0x7f - MOD_SIN_TABLE[16 + (idx & 31)])) / 254;
+        return s.last;
+    }
+
+    /** `wave` is LFO_WAVE_* (0…7), plus LFO_WAVE_HALF to read the shape half a
+     *  cycle on (spec §6.2). The randoms have no phase and ignore it; smooth
+     *  random keeps its course in `smooth`, the LFO's own. */
+    static int lfoSample(Engine e, int pos, int wave, SmoothRandom smooth) {
         int idx = (pos >>> 2) & 0x3f;
-        switch (wave & 3) {
-        case 0: return MOD_SIN_TABLE[idx];
-        case 1: return 0x7f - (idx << 2);
-        case 2: return idx < 32 ? 0x7f : -0x7f;
-        default: return ((int) (e.random() * 256) & 0xff) - 0x80;
+        if ((wave & 7) == LFO_WAVE_SMOOTH_RANDOM) return lfoSmoothRandom(e, idx, smooth);
+        if ((wave & LFO_WAVE_HALF) != 0) idx = (idx + 32) & 0x3f;
+        switch (wave & 7) {
+        case LFO_WAVE_SINE: return MOD_SIN_TABLE[idx];
+        case LFO_WAVE_RAMP_DOWN: return 0x7f - (idx << 2);
+        case LFO_WAVE_SQUARE: return idx < 32 ? 0x7f : -0x7f;
+        case LFO_WAVE_RAMP_UP: return (idx << 2) - 0x7f;   /* ramp down negated */
+        case LFO_WAVE_SQUARE_UP: return idx < 32 ? 0x7f : 0;
+        case LFO_WAVE_SQUARE_DOWN: return idx < 32 ? -0x7f : 0;
+        default: return lfoRandomByte(e);   /* LFO_WAVE_RANDOM */
         }
     }
 
-    static int lfoSampleWide(Engine e, int pos, int wave) {
-        return lfoSample(e, (pos / LFO_STEPS_PER_ENTRY) << 2, wave);
+    static int lfoSampleWide(Engine e, int pos, int wave, SmoothRandom smooth) {
+        return lfoSample(e, (pos / LFO_STEPS_PER_ENTRY) << 2, wave, smooth);
     }
 
     static double attenGainOf(int octet) { return octet <= 0 ? 1.0 : META_MIX_GAIN[octet & 0xff]; }
 
     /* ── pitch conversions ── */
 
+    /** A slide counted in periods or in Hz lands on the 65536-TET grid: a note
+     *  word and its sixteenths. Every row starts its slide afresh from the
+     *  note, so what is rounded away here adds up over a long one (spec §3.4). */
+    private static double onPitchGrid(double noteVal) { return JsMath.round(noteVal * 16.0) / 16.0; }
+
     static double noteValToAmigaPeriod(double noteVal) {
         return AMIGA_BASE_PERIOD * JsMath.pow(2.0, -(noteVal - MIDDLE_C) / 4096.0);
     }
 
-    static int amigaPeriodToNoteVal(double period) {
-        return (int) JsMath.round(MIDDLE_C + 4096.0 * JsMath.log2(AMIGA_BASE_PERIOD / period));
+    static double amigaPeriodToNoteVal(double period) {
+        return onPitchGrid(MIDDLE_C + 4096.0 * JsMath.log2(AMIGA_BASE_PERIOD / period));
     }
 
     static double noteValToFreqHz(double noteVal) {
         return LINEAR_FREQ_C4_HZ * JsMath.pow(2.0, (noteVal - MIDDLE_C) / 4096.0);
     }
 
-    static int freqHzToNoteVal(double freq) {
-        return (int) JsMath.round(MIDDLE_C + 4096.0 * JsMath.log2(freq / LINEAR_FREQ_C4_HZ));
+    static double freqHzToNoteVal(double freq) {
+        return onPitchGrid(MIDDLE_C + 4096.0 * JsMath.log2(freq / LINEAR_FREQ_C4_HZ));
     }
 
     /** Song tuning pair → playback-rate multiplier. A pure ratio, no log/exp
@@ -235,25 +278,25 @@ final class Tables {
         return (f / JsMath.pow(2.0, (b - MIDDLE_C) / 4096.0)) / TUNING_REF_C4_HZ;
     }
 
-    static int amigaSlideTick(Voice v, int slideArg) {
+    static double amigaSlideTick(Voice v, int slideArg) {
         if (v.amigaPeriod < 0.0) v.amigaPeriod = noteValToAmigaPeriod(v.noteVal);
         v.amigaPeriod = dmax(v.amigaPeriod - slideArg, 1.0);
         return amigaPeriodToNoteVal(v.amigaPeriod);
     }
 
-    static int amigaSlideOnce(double noteVal, int slideArg) {
+    static double amigaSlideOnce(double noteVal, int slideArg) {
         double period = noteValToAmigaPeriod(noteVal);
         double np = dmax(period - slideArg, 1.0);
         return amigaPeriodToNoteVal(np);
     }
 
-    static int linearFreqSlideTick(Voice v, int slideArg) {
+    static double linearFreqSlideTick(Voice v, int slideArg) {
         if (v.linearFreq < 0.0) v.linearFreq = noteValToFreqHz(v.noteVal);
         v.linearFreq = dmax(v.linearFreq + slideArg, 1.0);
         return freqHzToNoteVal(v.linearFreq);
     }
 
-    static int linearFreqSlideOnce(double noteVal, int slideArg) {
+    static double linearFreqSlideOnce(double noteVal, int slideArg) {
         double freq = noteValToFreqHz(noteVal);
         double nf = dmax(freq + slideArg, 1.0);
         return freqHzToNoteVal(nf);

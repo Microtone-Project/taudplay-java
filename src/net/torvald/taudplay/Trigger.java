@@ -15,7 +15,7 @@ final class Trigger {
     /** What the INSTRUMENT left on the note-pan axis for the trigger just
      *  run: [notePan, noteElevation, present]. Read only by
      *  triggerMetaOrNote. */
-    private static final class NotePanSeed { double pan, elevation; boolean present; }
+    static final class NotePanSeed { double pan, elevation; boolean present; }
 
     private static void resolveActiveEnvelopes(Voice v, Inst inst, Patch patch) {
         EnvPoint[] pitEnv = inst.pfEnvelopes, filEnv = inst.pfEnvelopes;
@@ -89,6 +89,7 @@ final class Trigger {
             v.activeDefaultResonance = inst.defaultResonance16();
             v.activeAttenGain = Tables.attenGainOf(inst.initialAttenOctet);
         }
+        v.fadeWaits = inst.fadeWaits();
     }
 
     static void applyActiveSample(Voice v, Inst inst, Patch patch) {
@@ -127,7 +128,7 @@ final class Trigger {
             v.activeVibratoSweep = vibDefer ? inst.vibratoSweep : patch.vibratoSweep;
             v.activeVibratoDepth = vibDefer ? inst.vibratoDepth : patch.vibratoDepth;
             v.activeVibratoRate = vibDefer ? inst.vibratoRate : patch.vibratoRate;
-            v.activeVibratoWaveform = patch.vibratoWaveform == 0xff ? inst.vibratoWaveform() : patch.vibratoWaveform;
+            v.activeVibratoWaveform = patch.vibratoWaveform == 0xff ? inst.vibratoWaveform() : patch.vibratoWaveform & 0x0f;
             if (patch.isStereo()) {
                 v.activeChanCount = 2;
                 v.activeChanMode = patch.chanMode;
@@ -137,6 +138,16 @@ final class Trigger {
                 v.activeChanMode = 0;
                 v.activeChanPtr2 = 0;
             }
+        }
+        /* A loop list (§8.2 "Loop lists") stands in for the sample's length,
+         * play start and loop; a one-shot keeps being one, taking only the
+         * length and play start. The caller settles the list (Loops.start)
+         * once the playhead and the key-off stand. */
+        v.loopList = patch != null ? patch.loops : inst.loops;
+        if (v.loopList != null) {
+            v.activeSampleLength = v.loopList.length;
+            v.activeSamplePlayStart = v.loopList.playStart;
+            if ((v.activeLoopMode & 3) == 3) v.loopList = null;
         }
         resolveActiveEnvelopes(v, inst, patch);
     }
@@ -151,6 +162,7 @@ final class Trigger {
     private static void dropBackgroundVoice(Engine e, int idx) {
         Voice culled = e.bg[idx];
         culled.active = false;
+        culled.relArmed = false;
         e.bgRemoveAt(idx);
         if (culled.fmRig != null) {
             for (int i = e.bgCount - 1; i >= 0; i--) {
@@ -179,8 +191,9 @@ final class Trigger {
      *  ramped out, not dropped; a hard drop only past twice the cap. */
     static void capBackgroundVoices(Engine e) {
         int live = 0, held = 0;
+        if (e.releaseCapHold) { e.releaseCapDue = true; return; }
         for (int i = 0; i < e.bgCount; i++) {
-            if (e.bg[i].fmOperator) continue;
+            if (e.bg[i].fmOperator || Spatial.isParked(e, e.bg[i])) continue;
             held++;
             if (!bgLeaving(e.bg[i])) live++;
         }
@@ -191,14 +204,16 @@ final class Trigger {
                 if (!bgLeaving(v) && !v.isLayerChild && !v.fmOperator) { idx = i; break; }
             }
             if (idx < 0) for (int i = 0; i < e.bgCount; i++) if (!bgLeaving(e.bg[i]) && !e.bg[i].fmOperator) { idx = i; break; }
-            /* A ghosted rack's operands follow its carrier's ramp (bgLeaving). */
+            /* A ghosted rack's operands follow its carrier's ramp (bgLeaving).
+             * The limit taking a note is not its release (§9.22). */
+            e.bg[idx].relArmed = false;
             Sampler.startCutRamp(e, e.bg[idx]);
             live--;
         }
         while (held > 2 * MAX_BG_VOICES) {
             int idx = -1;
-            for (int i = 0; i < e.bgCount; i++) if (!e.bg[i].isLayerChild && !e.bg[i].fmOperator) { idx = i; break; }
-            if (idx < 0) for (int i = 0; i < e.bgCount; i++) if (!e.bg[i].fmOperator) { idx = i; break; }
+            for (int i = 0; i < e.bgCount; i++) if (!e.bg[i].isLayerChild && !e.bg[i].fmOperator && !Spatial.isParked(e, e.bg[i])) { idx = i; break; }
+            if (idx < 0) for (int i = 0; i < e.bgCount; i++) if (!e.bg[i].fmOperator && !Spatial.isParked(e, e.bg[i])) { idx = i; break; }
             dropBackgroundVoice(e, idx);
             held--;
         }
@@ -211,6 +226,7 @@ final class Trigger {
             if (!bg.isLayerChild || bg.sourceChannel != vi) continue;
             if (bg.fmOperator) continue;
             bg.isLayerChild = false;
+            bg.partOfNote = 0;
             bg.layerPitchMod = 0;
             int nna = override >= 0 ? override : e.instruments[bg.instrumentId].newNoteAction();
             switch (nna) {
@@ -294,21 +310,87 @@ final class Trigger {
         return syl;
     }
 
-    /** glide: a G/L on a silent lane, triggering as its note's glide (lyrics). */
+    /** A lane's note: a note still armed on the voice is let go by it — the
+     *  implicit release of a new note on the lane (§9.22) — the releases still
+     *  following the lane are left to ring where they are, and the new note is
+     *  armed with its own instrument's release, if any. A GLIDE with no
+     *  instrument byte (a G or L that starts a silent lane again: a lyric
+     *  syllable's) strikes nothing: no release is fired or armed, and what
+     *  follows the lane goes on following. With an instrument byte it is a
+     *  strike. */
     static void triggerMetaOrNote(Engine e, Voice voice, int vi, double noteVal, int instId, int rowVolOverride,
                                   boolean glide) {
+        int noteInst = instId != 0 ? instId : voice.laneInst;
+        if (e.fx != null && !(glide && instId == 0)) e.fx.restruck(e, vi);
+        if (glide && instId == 0) {
+            triggerMetaOrNote0(e, voice, vi, noteVal, instId, rowVolOverride, glide);
+            Release.followGlide(e, vi, noteVal);
+            return;
+        }
+        if (voice.relArmed) Release.fire(e, voice);
+        triggerMetaOrNote0(e, voice, vi, noteVal, instId, rowVolOverride, glide);
+        Release.unfollow(e, vi);
+        /* A strike that keeps a note let go (Z $DFFF) has been let go already. */
+        if (!(voice.keyOff || voice.noteFading)) Release.arm(e, voice, noteInst, noteVal);
+    }
+
+    /** The layers of a note that the lane's controllers let sound (Control), in
+     *  place: the first of them is the note's layer 0. */
+    private static int layersSounding(Engine e, int vi, Meta.Layer[] layers, int n, double noteVal, int seedVol, int relVel) {
+        int m = 0;
+        for (int k = 0; k < n; k++) {
+            Meta.Layer l = layers[k];
+            if (Control.sounds(e, vi, l.instIdx, pitchOf(l, noteVal), seedVol, relVel)) layers[m++] = l;
+        }
+        return m;
+    }
+
+    /** A voice of a layered metainstrument's note: it sounds layer `layer`,
+     *  whose chain it passes through before the named instrument's (engine spec
+     *  §12.4 Routing), and that route's LFOs restart for it when the buses next
+     *  run. */
+    private static void strikeLayer(Engine e, Voice v, int layer) {
+        v.layerInst = layer;
+        if (!v.imixStruck) { v.imixStruck = true; e.imixStruckPending++; }
+    }
+
+    /** Strike the first entry of a table — layer 0, operator 0 — on the lane's own
+     *  voice. `bare`: the note named no instrument, and what a number would bring
+     *  stays the lane's (§5.2): its note pan, and the invert loop's place. */
+    private static void strikeFirst(Engine e, Voice voice, Meta.Layer entry, double noteVal,
+                                    int rowVolOverride, boolean bare, NotePanSeed seed) {
+        double pan = voice.notePan;
+        double elevation = voice.noteElevation;
+        int invertPos = voice.invertWritePos;
+        triggerNoteSeed(e, voice, pitchOf(entry, noteVal), entry.instIdx, rowVolOverride, seed, null);
+        if (!bare) return;
+        voice.notePan = pan;
+        voice.noteElevation = elevation;
+        voice.invertWritePos = invertPos;
+    }
+
+    /** glide: a G/L on a silent lane, triggering as its note's glide (lyrics).
+     *  `instId` 0: a note without a number, which plays the lane's instrument. */
+    private static void triggerMetaOrNote0(Engine e, Voice voice, int vi, double noteVal, int instId, int rowVolOverride,
+                                           boolean glide) {
         Meta.Layer[] layers = new Meta.Layer[META_MAX_LAYERS];
         NotePanSeed seed = new NotePanSeed();
+        boolean bare = instId == 0;
 
-        if (instId != 0) voice.displayInst = instId;
+        if (!bare) voice.laneInst = instId;
+        voice.displayInst = voice.laneInst;
         /* A note on an instrument with a mixing chain (item 217): its bus
          * restarts the LFOs that retrigger on a note, at the top of the span
          * this lands in. */
-        e.imixTrig[(voice.displayInst != 0 ? voice.displayInst : voice.instrumentId) & 0x3ff] = true;
+        e.imixTrig[voice.displayInst & 0x3ff] = true;
         releaseLayerChildren(e, vi);
         Fm.dropFmOperators(e, vi);
-        Inst inst = instId != 0 ? e.instruments[instId] : e.instruments[voice.instrumentId];
+        voice.ranOut = false;
+        voice.panbrelloOffset = 0;      /* what a Y left (Tick) was the last note's */
+        voice.noteSerial = ++e.noteSerial;
+        Inst inst = e.instruments[voice.laneInst];
         if (!inst.isMeta()) {
+            if (bare) voice.instrumentId = voice.laneInst;      /* one still waiting (Z $D111), too */
             triggerNote(e, voice, noteVal, instId, rowVolOverride, lyricTrigger(voice, inst, instId, glide));
             voice.layerMixGain = 1.0;
             voice.layerRelDetune = 0;
@@ -318,10 +400,13 @@ final class Trigger {
             voice.isLayerChild = false;
             return;
         }
+        /* The lane has one note volume, whatever its layers: without a number it
+         * stays, and picks the layers as a volume written out would. */
+        if (bare && rowVolOverride < 0) rowVolOverride = voice.noteVolume;
         int gateVol = e.tsWideCells ? rowVolOverride >> 2 : rowVolOverride;
         int seedVol = gateVol >= 0 && gateVol <= 0x3f ? gateVol : 0x3f;
         if (inst.isFm()) {
-            triggerFmRack(e, voice, vi, noteVal, inst, rowVolOverride, seedVol);
+            triggerFmRack(e, voice, vi, noteVal, inst, rowVolOverride, seedVol, bare);
             return;
         }
         /* A table of a kind this engine does not know sounds nothing (§7.4):
@@ -333,15 +418,8 @@ final class Trigger {
             voice.layerFixedNote = -1;
             return;
         }
-        int nLayers = Inst.resolveMetaLayers(inst, noteVal, seedVol, layers);
-        if (inst.meta.strict) {
-            int n = 0;
-            for (int k = 0; k < nLayers; k++) {
-                Meta.Layer l = layers[k];
-                if (Inst.resolvePatch(e.instruments[l.instIdx], pitchOf(l, noteVal), seedVol) != null) layers[n++] = l;
-            }
-            nLayers = n;
-        }
+        int nLayers = resolveLayers(e, inst, noteVal, seedVol, layers);
+        nLayers = layersSounding(e, vi, layers, nLayers, noteVal, seedVol, -1);
         if (nLayers == 0) {
             voice.active = false;
             voice.layerMixGain = 1.0;
@@ -351,9 +429,8 @@ final class Trigger {
         }
         Meta.Layer l0 = layers[0];
         int chanPan = voice.channelPan, chanRowPan = voice.rowPan;
-        int chanPanbrello = voice.panbrelloOffset;
         double chanAzimuth = voice.panAzimuth, chanElevation = voice.panElevation;
-        triggerNoteSeed(e, voice, pitchOf(l0, noteVal), l0.instIdx, rowVolOverride, seed, null);
+        strikeFirst(e, voice, l0, noteVal, rowVolOverride, bare, seed);
         boolean l0HasPan = seed.present;
         double l0Pan = l0HasPan ? seed.pan : 0;
         double l0Elevation = l0HasPan ? seed.elevation : 0;
@@ -366,14 +443,17 @@ final class Trigger {
         voice.isLayerChild = false;
         voice.metaForeground = true;
         voice.metaForegroundDetune = l0.detune + l0.dDetune;
+        strikeLayer(e, voice, l0.instIdx);
         for (int k = 1; k < nLayers; k++) {
             Meta.Layer lk = layers[k];
             Voice child = new Voice();
-            seedChildLaneContext(child, voice, chanPan, chanRowPan, chanPanbrello, chanAzimuth, chanElevation);
+            seedChildLaneContext(child, voice, chanPan, chanRowPan, voice.panbrelloOffset, chanAzimuth, chanElevation);
+            child.sourceChannel = vi;       /* first: it is struck under the lane's controllers */
             triggerNoteSeed(e, child, pitchOf(lk, noteVal), lk.instIdx, rowVolOverride, seed, null);
             child.isLayerChild = true;
-            child.sourceChannel = vi;
+            child.partOfNote = voice.noteSerial;
             child.displayInst = voice.displayInst;
+            strikeLayer(e, child, lk.instIdx);
             child.layerRelDetune = lk.note(noteVal) - l0.note(noteVal);
             child.layerFixedNote = lk.fixedPitch ? pitchOf(lk, noteVal) : -1;
             child.pitchExcess = lk.excess(noteVal);
@@ -393,7 +473,7 @@ final class Trigger {
     }
 
     private static void triggerFmRack(Engine e, Voice voice, int vi, double noteVal, Inst inst,
-                                      int rowVolOverride, int seedVol) {
+                                      int rowVolOverride, int seedVol, boolean bare) {
         Meta meta = inst.meta;
         Meta.Layer[] ops = meta.layers;
         boolean[] referenced = new boolean[FM_MAX_OPERATORS];
@@ -409,11 +489,10 @@ final class Trigger {
         Fm.referencedOperators(meta.program, meta.programLen, meta.count, referenced);
 
         int chanPan = voice.channelPan, chanRowPan = voice.rowPan;
-        int chanPanbrello = voice.panbrelloOffset;
         double chanAzimuth = voice.panAzimuth, chanElevation = voice.panElevation;
         /* What each operator SOUNDS: the trigger at its ratio, or a FIXED-
          * frequency operator's own note (item 278, the DX7's FIXED mode). */
-        triggerNote(e, voice, pitchOf(ops[0], noteVal), ops[0].instIdx, rowVolOverride, null);
+        strikeFirst(e, voice, ops[0], noteVal, rowVolOverride, bare, new NotePanSeed());
         voice.layerMixGain = 1.0;
         voice.layerRelDetune = 0;
         voice.layerFixedNote = ops[0].fixedPitch ? pitchOf(ops[0], noteVal) : -1;
@@ -433,19 +512,22 @@ final class Trigger {
         Fm.seedGains(rig, meta);
         voice.fmRig = rig;
         rig.voices[0] = voice;
+        Control.update(e, voice);   /* a rack's voice answers no controller */
 
         for (int k = 1; k < meta.count; k++) {
             if (!referenced[k] || !fmSounds(e, ops[k], noteVal, seedVol)) continue;
             Voice op = new Voice();
-            seedChildLaneContext(op, voice, chanPan, chanRowPan, chanPanbrello, chanAzimuth, chanElevation);
+            seedChildLaneContext(op, voice, chanPan, chanRowPan, voice.panbrelloOffset, chanAzimuth, chanElevation);
             /* Its filter runs at the rack's rate (Fm): said before the
              * trigger makes the first coefficients. */
             op.filterOversample = e.fmOversample;
             triggerNote(e, op, pitchOf(ops[k], noteVal), ops[k].instIdx, rowVolOverride, null);
             op.isLayerChild = true;
+            op.partOfNote = voice.noteSerial;
             op.fmOperator = true;
             op.fmParent = voice;
             op.sourceChannel = vi;
+            Control.update(e, op);
             op.displayInst = voice.displayInst;
             op.layerRelDetune = ops[k].note(noteVal) - ops[0].note(noteVal);
             op.layerFixedNote = ops[k].fixedPitch ? pitchOf(ops[k], noteVal) : -1;
@@ -463,6 +545,123 @@ final class Trigger {
         capBackgroundVoices(e);
     }
 
+    /** One voice of a release note (§9.22): a fresh background voice of lane vi,
+     *  in the lane's context as `src` — the note let go — left it, struck with
+     *  instrument instId at noteVal. Its pan is the instrument's where it has
+     *  one, else the note's. */
+    private static Voice releaseVoice(Engine e, Voice src, int vi, int instId, double noteVal, int vol, NotePanSeed seed) {
+        Voice r = contextVoice(e, src, vi);
+        triggerNoteSeed(e, r, noteVal, instId, vol, seed, null);
+        r.displayInst = instId;
+        return r;
+    }
+
+    /** …the voice alone, in its context and in the pool. */
+    private static Voice contextVoice(Engine e, Voice src, int vi) {
+        Voice r = new Voice();
+        seedChildLaneContext(r, src, src.channelPan, src.rowPan, src.panbrelloOffset, src.panAzimuth, src.panElevation);
+        r.fader = src.fader;
+        r.notePan = src.notePan;
+        r.noteElevation = src.noteElevation;
+        r.sourceChannel = vi;
+        e.bgPush(r);
+        return r;
+    }
+
+    /** Sound release instrument instId at noteVal and volume `vol` for the note
+     *  `src` lets go on lane vi (§9.22, engine spec §5.10), `gain` below its own
+     *  level: voices of its own in the background pool, beside whatever the lane
+     *  plays next — ghosts from the start, which no later row commands but the
+     *  lane's past-note actions, its mute and its fader, and (`follow`: fired
+     *  from the lane's own note) its pitch commands until it strikes a new note
+     *  (Release). A layered instrument sounds each layer its zones pick as one
+     *  such voice (pans and detunes as the layers would have them), an FM rack
+     *  as a rack; never armed. The polyphony cap waits for the next tick: this
+     *  runs inside the voice loops. */
+    static void triggerReleaseNote(Engine e, Voice src, int vi, int instId, double noteVal, int vol,
+                                   double gain, boolean follow) {
+        if (instId <= 0 || instId > 1023) return;
+        e.imixTrig[instId] = true;
+        e.releaseCapHold = true;
+        releaseNote(e, src, vi, instId, noteVal, vol, gain, follow);
+        e.releaseCapHold = false;
+    }
+
+    private static void releaseNote(Engine e, Voice src, int vi, int instId, double noteVal, int vol,
+                                    double gain, boolean follow) {
+        Inst inst = e.instruments[instId];
+        NotePanSeed seed = new NotePanSeed();
+        if (!inst.isMeta()) {
+            if (!Control.sounds(e, vi, instId, noteVal, narrowVolAxis(e, vol), src.relVel)) return;
+            Voice r = releaseVoice(e, src, vi, instId, noteVal, vol, seed);
+            r.activeAttenGain *= gain;
+            r.relFollow = follow;
+            return;
+        }
+        int gateVol = e.tsWideCells ? vol >> 2 : vol;
+        int seedVol = gateVol >= 0 && gateVol <= 0x3f ? gateVol : 0x3f;
+        if (inst.isFm()) {
+            Voice r = contextVoice(e, src, vi);     /* in the pool first: its operators come after it */
+            triggerFmRack(e, r, vi, noteVal, inst, vol, seedVol, false);
+            r.displayInst = instId;
+            r.activeAttenGain *= gain;
+            r.relFollow = follow;       /* its operators follow it as their rack's */
+            return;
+        }
+        if (inst.meta.type != META_TYPE_LAYERED) return;
+        Meta.Layer[] layers = new Meta.Layer[META_MAX_LAYERS];
+        int nLayers = resolveLayers(e, inst, noteVal, seedVol, layers);
+        nLayers = layersSounding(e, vi, layers, nLayers, noteVal, seedVol, src.relVel);
+        double basePan = src.notePan, baseElevation = src.noteElevation, l0Pan = 0, l0Elevation = 0;
+        for (int k = 0; k < nLayers; k++) {
+            Meta.Layer l = layers[k];
+            Voice r = releaseVoice(e, src, vi, l.instIdx, pitchOf(l, noteVal), vol, seed);
+            /* Named by the release instrument, through its layer's chain first. */
+            r.displayInst = instId;
+            strikeLayer(e, r, l.instIdx);
+            r.pitchExcess = l.excess(noteVal);
+            r.layerMixGain = Tables.META_MIX_GAIN[l.mixOctet & 0xff];
+            r.activeAttenGain *= gain;
+            r.relFollow = follow && !l.fixedPitch;
+            r.relFollowOffset = l.note(noteVal) - noteVal;
+            /* Layer 0's own pan, where it has one, is the note's; every other
+             * layer keeps its place against it (triggerMetaOrNote). */
+            if (k == 0) {
+                if (seed.present) {
+                    basePan = seed.pan; baseElevation = seed.elevation;
+                    l0Pan = seed.pan; l0Elevation = seed.elevation;
+                }
+            } else {
+                r.notePan = Spatial.boundNotePan(e, basePan + (seed.present ? seed.pan - l0Pan : 0));
+                r.noteElevation = baseElevation + (seed.present ? seed.elevation - l0Elevation : 0);
+            }
+        }
+    }
+
+    /** A layer struck by a controller's move (Control.strikeMoved): one voice of
+     *  lane vi beside whatever it plays, in the lane's context as `src` stands. */
+    static void triggerStruckLayer(Engine e, Voice src, int vi, int slot, Meta.Layer l, double noteVal, int vol) {
+        Voice r = releaseVoice(e, src, vi, l.instIdx, pitchOf(l, noteVal), vol, new NotePanSeed());
+        e.imixTrig[slot & 0x3ff] = true;
+        r.displayInst = slot;
+        strikeLayer(e, r, l.instIdx);
+        r.pitchExcess = l.excess(noteVal);
+        r.layerMixGain = Tables.META_MIX_GAIN[l.mixOctet & 0xff];
+    }
+
+    /** The layers a trigger at noteVal and seedVol picks; a strict table's only
+     *  where their instrument has a patch for it. */
+    private static int resolveLayers(Engine e, Inst inst, double noteVal, int seedVol, Meta.Layer[] layers) {
+        int nLayers = Inst.resolveMetaLayers(inst, noteVal, seedVol, layers);
+        if (!inst.meta.strict) return nLayers;
+        int n = 0;
+        for (int k = 0; k < nLayers; k++) {
+            Meta.Layer l = layers[k];
+            if (Inst.resolvePatch(e.instruments[l.instIdx], pitchOf(l, noteVal), seedVol) != null) layers[n++] = l;
+        }
+        return n;
+    }
+
     static int narrowVolAxis(Engine e, int v) {
         return iclamp(e.tsWideCells ? v >> 2 : v, 0, 0x3f);
     }
@@ -471,10 +670,55 @@ final class Trigger {
         triggerNoteSeed(e, voice, noteVal, instId, volOverride, new NotePanSeed(), lyricPatch);
     }
 
+    private static boolean plainSample(Inst inst) { return !inst.isMeta() && !inst.isChip() && inst.formant == null; }
+
+    /** What Z $DFFF's strike keeps of the note it is struck on top of: how far
+     *  its envelopes have run and whether they are stopped, its key-off and its
+     *  fade. */
+    private static final class Kept {
+        final boolean keyOff, fading;
+        final int fadeStep;
+        final double volume, mix, mixStep;
+        final boolean volOn, panOn, pitchOn, filterOn;
+        final double volAt, panAt, pitchAt, filterAt;
+        final double[] at = new double[4];
+
+        Kept(Voice v) {
+            keyOff = v.keyOff; fading = v.noteFading;
+            fadeStep = v.activeFadeoutStep;
+            volume = v.fadeoutVolume; mix = v.fadeoutMix; mixStep = v.fadeoutMixStep;
+            volOn = v.volEnvOn; panOn = v.panEnvOn; pitchOn = v.pitchEnvOn; filterOn = v.filterEnvOn;
+            volAt = v.envVolume; panAt = v.envPan; pitchAt = v.envPitchValue; filterAt = v.envFilterValue;
+            at[0] = Envelope.elapsed(v.activeVolEnv, v.envIndex, v.envTimeSec);
+            at[1] = Envelope.elapsed(v.activePanEnv, v.envPanIndex, v.envPanTimeSec);
+            at[2] = Envelope.elapsed(v.activePitchEnv, v.envPitchIndex, v.envPitchTimeSec);
+            at[3] = Envelope.elapsed(v.activeFilterEnv, v.envFilterIndex, v.envFilterTimeSec);
+        }
+
+        void restore(Engine e, Voice v) {
+            Envelope.seek(e, v, at);
+            /* An envelope S $77…$7D stopped stays where it was stopped. */
+            v.volEnvOn = volOn;
+            v.panEnvOn = panOn;
+            v.pitchEnvOn = pitchOn;
+            v.filterEnvOn = filterOn;
+            if (!volOn) { v.envVolume = volAt; v.envVolMix = volAt; }
+            if (!panOn) v.envPan = panAt;
+            if (!pitchOn) v.envPitchValue = pitchAt;
+            if (!filterOn) v.envFilterValue = filterAt;
+            v.noteFading = fading;
+            v.fadeoutVolume = volume;
+            v.fadeoutMix = mix;
+            v.fadeoutMixStep = mixStep;
+            v.activeFadeoutStep = fadeStep;
+        }
+    }
+
     private static void triggerNoteSeed(Engine e, Voice voice, double noteVal, int instId, int volOverride,
                                         NotePanSeed seed, FormantPatch lyricPatch) {
-        boolean mayCarry = voice.active && !voice.keyOff && !voice.noteFading &&
-            (instId == 0 || instId == voice.instrumentId);
+        /* Envelope carry (§5.3.2): from the note before, let go or not, while it
+         * still sounds (IT_MUSIC.ASM AllocateChannel: LastSlaveChannel). */
+        boolean mayCarry = voice.active && (instId == 0 || instId == voice.instrumentId);
         /* An OPL channel handed over by maybeSpawnBackgroundForNna (a
          * retrigger the New Note Action cuts) keeps its envelopes, as the
          * chip does — read before anything below marks the voice active. */
@@ -482,10 +726,19 @@ final class Trigger {
         /* …and a PSG pair handed over the same way keeps its envelopes too. */
         boolean psgCarry = voice.psgCarry && voice.active && voice.psg != null;
         int seedVolForLookup;
+        /* Z $DFFF: what the strike leaves as it was — taken before the new
+         * record comes in, whose envelopes then stand as long into themselves.
+         * A sampled voice's only: a layered note, a rack, a chip and a tract
+         * start afresh. */
+        Kept kept = voice.strikeKeeps && voice.active && !voice.metaForeground && voice.fmRig == null &&
+            voice.opl == null && voice.psg == null && voice.formant == null &&
+            plainSample(e.instruments[instId != 0 ? instId : voice.instrumentId]) ? new Kept(voice) : null;
 
         voice.oplCarry = false;
         voice.psgCarry = false;
         voice.pitchExcess = 0.0;   /* a layer's or an operator's is set by its trigger, after this */
+        voice.pedalHeld = false;
+        voice.relVel = -1;
 
         if (instId != 0) voice.instrumentId = instId;
         Inst inst = e.instruments[voice.instrumentId];
@@ -501,11 +754,14 @@ final class Trigger {
         if (formantChip != null) voice.activeSamplingRate = Formant.chipRate(formantChip);
         voice.tonePortaTarget = -1;
         voice.portaUnderway = false;
+        voice.portaQuick = false;
         voice.fineSlideLag = 0.0;
         voice.samplePos = voice.activeSamplePlayStart;
         voice.forward = true;
         voice.active = true;
-        voice.keyOff = false;
+        voice.ranOut = false;
+        voice.keyOff = kept != null && kept.keyOff;
+        Loops.start(voice);
         if (!(mayCarry && Envelope.envCarry(voice.activeVolEnvLoop))) {
             voice.envIndex = 0;
             voice.envTimeSec = 0.0;
@@ -521,7 +777,7 @@ final class Trigger {
         }
         Envelope.PfBox box = e.pfBox;
         if (!voice.hasPitchEnv) {
-            voice.envPitchValue = 0.5; voice.envPitchIndex = 0; voice.envPitchTimeSec = 0.0;
+            voice.envPitchValue = PITCH_ENV_REST; voice.envPitchIndex = 0; voice.envPitchTimeSec = 0.0;
         } else if (!(mayCarry && Envelope.envCarry(voice.activePitchEnvLoop))) {
             voice.envPitchValue = Envelope.seedPfRole(voice.activePitchEnv, voice.activePitchEnvLoop,
                 voice.activePitchEnvSustain, box);
@@ -545,11 +801,15 @@ final class Trigger {
         voice.attackRampSamples = inst.isChip() ? 0 : e.attackRampSamples;
         voice.autoVibPhase = 0;
         voice.autoVibTicksSinceTrigger = 0;
+        voice.autoVibSmooth.clear();
         voice.nesDpcmCounter = 63;
         voice.right.clear();
         voice.right.nesDpcmCounter = 63;
-        voice.invertWritePos = 0;
+        /* Invert loop goes on from where it was under a note that names no
+         * instrument (§8.4): only ProTracker's sample number moves n_wavestart. */
+        if (instId != 0) voice.invertWritePos = 0;
         voice.funkWalk = -1;
+        voice.takeInst = 0;
         voice.funkPos = -1;
         voice.funkWindow = -1;
         voice.funkXfade = 0;
@@ -557,8 +817,24 @@ final class Trigger {
         voice.modFunkXfade = 0;
         voice.randomVolBias = inst.volumeSwing != 0
             ? (int) (e.random() * (2 * inst.volumeSwing + 1)) - inst.volumeSwing : 0;
+        /* No louder than the instrument at its full volume: (1 + bias/255) times
+         * its global volume stays within 255 (IT_MUSIC.ASM ApplyRandomValues). */
+        if (voice.randomVolBias > 0 && inst.instGlobalVolume > 0) {
+            int room = 255 * 255 / inst.instGlobalVolume - 255;
+            if (voice.randomVolBias > room) voice.randomVolBias = room;
+        }
         voice.randomPanBias = inst.panSwing != 0
             ? (int) (e.random() * (2 * inst.panSwing + 1)) - inst.panSwing : 0;
+        /* Pitch-pan separation (§4.3): this note's own offset, beside the swing,
+         * never written into the note-pan axis — Impulse Tracker adds it to the
+         * voice's pan and leaves the channel's alone (IT_MUSIC.ASM
+         * InitPlayInstrument), so the next note starts from the lane again.
+         * Rounded, not truncated: a twelve-tone key sits between the grid's
+         * steps, and an exact 4 must not come out 3. */
+        voice.pitchPanBias = inst.pitchPanSeparation != 0
+            ? js_round((noteVal - (inst.pitchPanCentre + inst.dPitchPanCentre)) / 4096.0
+                       * inst.pitchPanSeparation * 6.0)
+            : 0.0;
 
         seed.present = false;
         seed.pan = 0;
@@ -576,22 +852,20 @@ final class Trigger {
                     Spatial.applyNoteElevation(e, voice, inst.defaultElevation());
                 }
             }
-            if (inst.pitchPanSeparation != 0) {
-                double noteDelta = (noteVal - (inst.pitchPanCentre + inst.dPitchPanCentre)) / 4096.0;
-                double panShift = trunc(noteDelta * inst.pitchPanSeparation * 4.0);
-                Spatial.applyNotePanSlide(e, voice, panShift);
-                seed.present = true;
-            }
             seed.pan = voice.notePan;
             seed.elevation = voice.noteElevation;
         }
         voice.currentCutoff = voice.activeDefaultCutoff;
         voice.currentResonance = voice.activeDefaultResonance;
+        voice.filterActive = false;
         voice.filterY1 = 0.0; voice.filterY2 = 0.0; voice.filterX1 = 0.0; voice.filterX2 = 0.0;
+        if (voice.harm != null) voice.harm.epoch = 0;   /* the harmonic filter, as the voice's own */
+        if (voice.harmOuter != null) voice.harmOuter.epoch = 0;
         voice.filterCutoffCached = -1;
         voice.filterResonanceCached = -1;
         voice.sfCents = Double.NaN; voice.sfCentsLeft = 0; voice.sfQLeft = 0; /* a new note's filter lands at once */
         voice.noteVal = noteVal;
+        voice.struckNote = noteVal;
         voice.basePitch = noteVal;
         voice.renderPitch = noteVal;
         voice.amigaPeriod = -1.0;
@@ -616,8 +890,16 @@ final class Trigger {
         voice.panEnvOn = true;
         voice.pitchEnvOn = true;
         voice.filterEnvOn = true;
+        if (kept != null) {
+            kept.restore(e, voice);
+        } else {
+            voice.envVolWas = 1.0;
+            voice.envPanWas = voice.envFilterWas = 0.5;
+            voice.envPitchWas = PITCH_ENV_REST;
+        }
         voice.metaForeground = false;
         voice.metaForegroundDetune = 0;
+        voice.layerInst = 0;        /* a layered metainstrument's trigger names the layer after this */
         voice.fmRig = null;
         /* The OPL channel (item 209): keyed on here, carried or fresh. */
         if (inst.opl != null) {
@@ -644,9 +926,22 @@ final class Trigger {
         } else {
             voice.formant = null;
         }
-        if (voice.vibratoRetrig) voice.vibratoLfoPos = 0;
-        if (voice.tremoloRetrig) voice.tremoloLfoPos = 0;
-        if (voice.panbrelloRetrig) voice.panbrelloLfoPos = 0;
+        /* A restart sets smooth random out from the middle line again, as it puts
+         * every other shape back at its start. */
+        if (voice.vibratoRetrig) { voice.vibratoLfoPos = 0; voice.vibratoSmooth.clear(); }
+        if (voice.tremoloRetrig) { voice.tremoloLfoPos = 0; voice.tremoloSmooth.clear(); }
+        if (voice.panbrelloRetrig) { voice.panbrelloLfoPos = 0; voice.panbrelloSmooth.clear(); }
+        /* Struck under its lane's controllers (Control). */
+        voice.ctlNote = noteVal;
+        voice.ctlVol = seedVolForLookup;
+        Control.update(e, voice);
+        if (voice.ctlPitch != 0.0) {
+            voice.playbackRate = Sampler.computePlaybackRate(e, voice, dclamp(noteVal + voice.ctlPitch, 0x20, 0xffff),
+                                                             e.tuningRatio);
+        }
+        /* The mixer moves the playhead by the current rate before it brings that
+         * to the target: a note's first frame went by at the last note's rate. */
+        voice.currentPlaybackRate = voice.playbackRate;
     }
 
     private static final class DupKey { int newInstId; double newNote; long newSmpPtr; int newSmpLen; }
@@ -698,12 +993,18 @@ final class Trigger {
              * voice through a ghost, since the note is about to reuse it — as
              * a New Note Action's cut is. */
             Voice r = isFg ? ghostRig(e, v, channel) : v;
-            if (r != null) Sampler.startCutRamp(e, r);
+            Release.fire(e, r);
+            Sampler.startCutRamp(e, r);
             if (isFg) { v.active = false; capBackgroundVoices(e); }
             break;
         }
-        case 1: v.keyOff = true; Envelope.applyKeyLift(v, existInst); break;
-        case 2: v.noteFading = true; break;
+        case 1:
+            if (Control.hold(e, v, false)) break;   /* the sustain pedal's */
+            Release.fire(e, v);
+            v.keyOff = true;
+            Envelope.applyKeyLift(v, existInst);
+            break;
+        case 2: Release.fire(e, v); v.noteFading = true; break;
         default: break;
         }
     }
@@ -714,7 +1015,7 @@ final class Trigger {
          * too, against the lane's instrument; types 1-3 ask only about a
          * named one. */
         boolean bare = instId == 0;
-        if (bare) instId = e.voices[channel].instrumentId;
+        if (bare) instId = e.voices[channel].laneInst;
         if (instId == 0) return;
         principalOf(e, instId, note, k);
         Inst newInst = e.instruments[k.newInstId];
@@ -748,6 +1049,7 @@ final class Trigger {
         v.elevStep = src.elevStep; v.elevLeft = src.elevLeft;
         v.instrumentId = src.instrumentId;
         v.displayInst = src.displayInst;
+        v.layerInst = src.layerInst;
         v.samplePos = src.samplePos;
         v.playbackRate = src.playbackRate;
         v.currentPlaybackRate = src.currentPlaybackRate;
@@ -792,6 +1094,7 @@ final class Trigger {
         v.fadeoutMixStep = src.fadeoutMixStep;
         v.autoVibPhase = src.autoVibPhase;
         v.autoVibTicksSinceTrigger = src.autoVibTicksSinceTrigger;
+        v.autoVibSmooth.copyFrom(src.autoVibSmooth);
         v.currentCutoff = src.currentCutoff;
         v.currentResonance = src.currentResonance;
         v.filterSfMode = src.filterSfMode;
@@ -801,6 +1104,10 @@ final class Trigger {
         v.filterB1 = src.filterB1;
         v.filterY1 = src.filterY1;
         v.filterY2 = src.filterY2;
+        /* The note's harmonic filter goes on with it; the lane's voice makes a
+         * new one for whatever it plays next. */
+        v.harm = src.harm; src.harm = null;
+        v.harmOuter = src.harmOuter; src.harmOuter = null;
         v.filterIsBiquad = src.filterIsBiquad;
         v.filterBqB02 = src.filterBqB02;
         v.filterBqB1 = src.filterBqB1;
@@ -816,8 +1123,10 @@ final class Trigger {
         v.sfQIncr = src.sfQIncr; v.sfQLeft = src.sfQLeft; v.sfQAim = src.sfQAim;
         v.randomVolBias = src.randomVolBias;
         v.randomPanBias = src.randomPanBias;
+        v.pitchPanBias = src.pitchPanBias;
         v.panbrelloOffset = src.panbrelloOffset;
         v.noteVal = src.noteVal;
+        v.struckNote = src.struckNote;
         v.basePitch = src.basePitch;
         v.amigaPeriod = src.amigaPeriod;
         v.linearFreq = src.linearFreq;
@@ -825,6 +1134,8 @@ final class Trigger {
         v.panEnvOn = src.panEnvOn;
         v.pitchEnvOn = src.pitchEnvOn;
         v.filterEnvOn = src.filterEnvOn;
+        v.envVolWas = src.envVolWas; v.envPanWas = src.envPanWas;
+        v.envPitchWas = src.envPitchWas; v.envFilterWas = src.envFilterWas;
         v.metaForeground = src.metaForeground;
         v.metaForegroundDetune = src.metaForegroundDetune;
         v.noteFading = src.noteFading;
@@ -847,6 +1158,10 @@ final class Trigger {
         v.activeSampleDetune = src.activeSampleDetune;
         v.pitchExcess = src.pitchExcess;
         v.activeLoopMode = src.activeLoopMode;
+        v.loopList = src.loopList;
+        v.loopIdx = src.loopIdx;
+        v.loopLeft = src.loopLeft;
+        v.loopReleased = src.loopReleased;
         v.funkWindow = src.funkWindow;
         v.modFunkWindow = src.modFunkWindow;
         v.activeVibratoSpeed = src.activeVibratoSpeed;
@@ -873,9 +1188,36 @@ final class Trigger {
         v.activeFilterEnvLoop = src.activeFilterEnvLoop;
         v.activeFilterEnvSustain = src.activeFilterEnvSustain;
         v.activeFadeoutStep = src.activeFadeoutStep;
+        v.fadeWaits = src.fadeWaits;
         v.activeDefaultCutoff = src.activeDefaultCutoff;
         v.activeDefaultResonance = src.activeDefaultResonance;
         v.activeAttenGain = src.activeAttenGain;
+        /* The note's release goes with it (§9.22): ghostRig disarms the lane. */
+        v.relArmed = src.relArmed;
+        v.relInst = src.relInst;
+        v.relFlags = src.relFlags;
+        v.relDecay = src.relDecay;
+        v.relVol = src.relVol;
+        v.relNote = src.relNote;
+        v.relBase = src.relBase;
+        v.relHeld = src.relHeld;
+        /* …and what the lane's controllers make of it, its pedal with it. */
+        v.pedalHeld = src.pedalHeld;
+        v.pedalForce = src.pedalForce;
+        v.relVel = src.relVel;
+        v.ctlNote = src.ctlNote;
+        v.ctlVol = src.ctlVol;
+        v.ctlOn = src.ctlOn;
+        v.ctlPitch = src.ctlPitch;
+        v.ctlVibrato = src.ctlVibrato;
+        v.ctlVibratoHz = src.ctlVibratoHz;
+        v.ctlGain = src.ctlGain;
+        v.ctlPan = src.ctlPan;
+        v.fxPan = src.fxPan;
+        v.fxCut = src.fxCut;
+        v.fxRes = src.fxRes;
+        v.ctlCutoff = src.ctlCutoff;
+        v.ctlResonance = src.ctlResonance;
         /* An OPL channel is the voice's whole sound and state: the ghost takes
          * a copy, clock and envelopes and all. A formant ghost keeps saying
          * the syllable it was saying, into its coda once released. */
@@ -889,6 +1231,7 @@ final class Trigger {
     private static Voice ghostRig(Engine e, Voice voice, int channel) {
         Voice bg = ghostVoice(e, voice, channel);
         e.bgPush(bg);
+        voice.relArmed = false;     /* the ghost has the note now, and its release */
         FmRig rig = voice.fmRig;
         if (rig == null) return bg;
         FmRig copy = bg.rigStore();
@@ -914,33 +1257,39 @@ final class Trigger {
 
     /** Apply New Note Action `nna` to a freshly spawned ghost. */
     private static void releaseGhost(Engine e, Voice bg, int nna) {
+        /* The note's key has left the lane, whatever happens to its sound. */
+        Release.key(e, bg);
         if (nna == 1) {
+            Release.fire(e, bg);
             Sampler.startCutRamp(e, bg);
         } else if (nna == 0 || nna == 4) {
             Envelope.keyOff(e, bg, false);
         } else if (nna == 3) {
+            Release.fire(e, bg);
             bg.noteFading = true;
         }
     }
 
     static void maybeSpawnBackgroundForNna(Engine e, Voice voice, int channel, int incomingInst) {
-        if (!voice.active) return;
+        /* An effector's key is silent: its notes are displaced (Effector.restruck). */
+        if (!voice.active || voice.fxKey) return;
+        if (incomingInst == 0) incomingInst = voice.laneInst;
         int nna = voice.nnaOverride >= 0 ? voice.nnaOverride : e.instruments[voice.instrumentId].newNoteAction();
         if (nna == 1 && voice.opl != null && voice.fmRig == null &&
-            e.instruments[incomingInst != 0 ? incomingInst : voice.instrumentId].isOpl()) {
+            e.instruments[incomingInst].isOpl()) {
             /* An OPL note cut by an OPL note is a retrigger of the same
              * channel (§5.5.2): no ghost, no ramp; triggerNote picks it up. */
             voice.oplCarry = true;
             return;
         }
         if (nna == 1 && voice.psg != null && voice.fmRig == null &&
-            e.instruments[incomingInst != 0 ? incomingInst : voice.instrumentId].isPsg()) {
+            e.instruments[incomingInst].isPsg()) {
             /* A PSG note cut by a PSG note re-keys the same pair, as OPL does (§5.5.4). */
             voice.psgCarry = true;
             return;
         }
         Voice bg = ghostRig(e, voice, channel);
-        if (bg != null) releaseGhost(e, bg, nna);
+        releaseGhost(e, bg, nna);
         capBackgroundVoices(e);
     }
 
@@ -952,8 +1301,10 @@ final class Trigger {
         /* An OPL or PSG note cut by a note of its own instrument is the chip
          * keying the same channel on again: no ghost — the plain restart. */
         if (nna == 1 && (v.opl != null || v.psg != null) && v.fmRig == null) return false;
-        Voice bg = ghostRig(e, v, vi);
-        if (bg != null) releaseGhost(e, bg, nna);
+        boolean armed = v.relArmed;
+        releaseGhost(e, ghostRig(e, v, vi), nna);
+        /* …and the note restarted is struck afresh: its own release, held from now. */
+        if (armed) { v.relArmed = true; v.relHeld = 0.0; }
         v.retrigFresh = true;
         v.attackRampSamples = inst.isChip() ? 0 : e.attackRampSamples;
         return true;
@@ -986,23 +1337,27 @@ final class Trigger {
     }
 
     static void applyPastNoteAction(Engine e, int channel, int action) {
+        /* Only the ghosts there were: a release these let go is a ghost of the
+         * lane too, and starts after them (§9.22). */
+        int n = e.bgCount;
         switch (action) {
         case 0:
             /* Ramped out, as every cut is; an FM operand ends with its carrier. */
-            for (int i = 0; i < e.bgCount; i++) {
+            for (int i = 0; i < n; i++) {
                 Voice bg = e.bg[i];
-                if (bg.sourceChannel == channel && !bg.fmOperator) Sampler.startCutRamp(e, bg);
+                if (bg.sourceChannel == channel && !bg.fmOperator) { Release.fire(e, bg); Sampler.startCutRamp(e, bg); }
             }
             break;
         case 1:
-            for (int i = 0; i < e.bgCount; i++) {
+            for (int i = 0; i < n; i++) {
                 Voice bg = e.bg[i];
                 if (bg.sourceChannel == channel) Envelope.keyOff(e, bg, false);
             }
             break;
         case 2:
-            for (int i = 0; i < e.bgCount; i++) {
-                if (e.bg[i].sourceChannel == channel) e.bg[i].noteFading = true;
+            for (int i = 0; i < n; i++) {
+                Voice bg = e.bg[i];
+                if (bg.sourceChannel == channel) { Release.fire(e, bg); bg.noteFading = true; }
             }
             break;
         default:
@@ -1048,8 +1403,8 @@ final class Trigger {
     }
 
     private static boolean zSlides(int op, int arg) {
-        /* Z $Exxx is the fadeout, not a slide (Effects OP_Z). */
-        return op == OP_Z && (arg & 0xfff) != 0 && (arg & 0xf000) != 0xe000;
+        /* Z $Dxxx is plumbing and Z $Exxx the fadeout, not a slide (Effects OP_Z). */
+        return op == OP_Z && (arg & 0xfff) != 0 && (arg & 0xf000) != 0xe000 && (arg & 0xf000) != 0xd000;
     }
 
     private static boolean rowSlidesSpatially(Cell row) {
@@ -1076,6 +1431,168 @@ final class Trigger {
             break;
         }
         default: break;
+        }
+    }
+
+    /* ── an effector's notes (Effector) ── */
+
+    /** Lane vi's voice becomes a KEY: silent, at `note`, with the volume and the
+     *  pan its instrument gives a note (a number beside it) or the lane's own.
+     *  `seed`: that pan. */
+    static void triggerFxKey(Engine e, int vi, double note, int instId, int vol, NotePanSeed seed) {
+        Voice v = e.voices[vi];
+        if (v.relArmed) Release.fire(e, v);
+        if (instId != 0) v.laneInst = instId;
+        releaseLayerChildren(e, vi);
+        Fm.dropFmOperators(e, vi);
+        Release.unfollow(e, vi);
+        v.active = v.ranOut = false;
+        v.noteSerial = ++e.noteSerial;
+        v.displayInst = v.laneInst;
+        v.panbrelloOffset = 0;
+        /* What sounds a note's own voice: the instrument itself, or the first
+         * layer or operator of a table that takes it. */
+        Inst inst = e.instruments[v.laneInst & 0x3ff];
+        double at = note;
+        if (inst.isFm()) {
+            if (inst.meta.count > 0) inst = e.instruments[inst.meta.layers[0].instIdx & 0x3ff];
+        } else if (inst.isMeta() && inst.meta.type == META_TYPE_LAYERED) {
+            Meta.Layer[] layers = new Meta.Layer[META_MAX_LAYERS];
+            if (Inst.resolveMetaLayers(inst, note, 0x3f, layers) != 0) {
+                at = pitchOf(layers[0], note);
+                inst = e.instruments[layers[0].instIdx & 0x3ff];
+            }
+        }
+        boolean meta = inst.isMeta();
+        Patch patch = meta ? null : Inst.resolvePatch(inst, at, 0x3f);
+        if (vol < 0 && instId != 0) vol = meta ? e.volMax : rowVolumeFromDefault(inst, patch, e.volMax);
+        if (vol < 0) vol = v.noteVolume;
+        v.instrumentId = 0;
+        triggerNote(e, v, note, 0, vol, null);
+        v.activeFadeoutStep = 0;        /* it lasts while a note of its does */
+        v.hasVolEnv = v.hasPanEnv = v.hasPitchEnv = v.hasFilterEnv = false;
+        v.layerMixGain = 1.0;
+        v.layerRelDetune = v.layerRelPan = v.layerRelElevation = 0;
+        v.layerFixedNote = -1;
+        v.isLayerChild = false;
+        v.fxKey = true;
+        if (instId != 0 && !meta) {
+            if (patch != null && patch.defaultPan != 0xff) {
+                Spatial.applyNotePanSet(e, v, patch.defaultPan);
+            } else if (((inst.panEnvLoop >> 7) & 1) != 0) {
+                if (e.tsSurroundModel == SURROUND_STEREO) {
+                    Spatial.applyNotePanSet(e, v, inst.defaultPan);
+                } else {
+                    Spatial.applyNotePanSet(e, v, inst.defaultAzimuth());
+                    Spatial.applyNoteElevation(e, v, inst.defaultElevation());
+                }
+            }
+        }
+        seed.pan = v.notePan;
+        seed.elevation = v.noteElevation;
+    }
+
+    /** A voice for an effector's note on lane vi, in its key's context and in the
+     *  pool; not yet struck. */
+    private static Voice fxVoice(Engine e, Voice key, int vi) {
+        Voice r = new Voice();
+        seedChildLaneContext(r, key, key.channelPan, key.rowPan, key.panbrelloOffset, key.panAzimuth, key.panElevation);
+        r.sourceChannel = vi;
+        e.bgPush(r);
+        return r;
+    }
+
+    /** Voice r, just struck for an effector: a child of lane vi's key at its place
+     *  against it, or for an echo a ghost where the lane stands now. */
+    private static void fxTag(Engine e, Voice key, Voice r, Effector.Note t, NotePanSeed seed, double detune,
+                              boolean fixed, int slot) {
+        boolean own = seed.present && !t.bare;
+        r.fader = key.fader;
+        r.displayInst = slot;
+        r.fxSerial = t.serial;
+        r.fxLine = t.line;
+        r.fxVol = t.frac;
+        r.partOfNote = 0;
+        r.layerRelPan = (own ? seed.pan - t.seedPan : 0) + t.pan;
+        r.layerRelElevation = own ? seed.elevation - t.seedElevation : 0;
+        r.notePan = Spatial.boundNotePan(e, (t.echo && !key.fxKey ? t.seedPan : key.notePan) + r.layerRelPan);
+        r.noteElevation = key.noteElevation + r.layerRelElevation;
+        r.snapPan = true;
+        if (t.echo) return;
+        r.isLayerChild = true;
+        r.layerRelDetune = t.offset + detune;
+        r.layerFixedNote = fixed ? r.noteVal : -1;
+        r.layerPitchMod = key.pitchModDelta;
+    }
+
+    /** Strike `noteVal` with instrument instId for lane vi's effector: one voice,
+     *  a voice a layer, or a rack, in the background pool. A plain instrument's
+     *  lyrics go on by a syllable a strike. */
+    static void triggerFxNote(Engine e, int vi, int instId, double noteVal, Effector.Note t) {
+        Voice key = e.voices[vi];
+        int vol = iclamp((int) js_round(key.noteVolume * t.frac), 0, e.volMax);
+        if (instId <= 0 || instId > 1023) return;
+        Inst inst = e.instruments[instId];
+        NotePanSeed seed = new NotePanSeed();
+        e.imixTrig[instId] = true;
+        if (!inst.isMeta()) {
+            Voice r = fxVoice(e, key, vi);
+            triggerNoteSeed(e, r, noteVal, instId, vol, seed, lyricTrigger(key, inst, 0, false));
+            fxTag(e, key, r, t, seed, 0.0, false, instId);
+            Release.arm(e, r, instId, noteVal);
+            return;
+        }
+        int seedVol = narrowVolAxis(e, vol);
+        if (inst.isFm()) {
+            Voice r = fxVoice(e, key, vi);
+            triggerFmRack(e, r, vi, noteVal, inst, vol, seedVol, false);
+            fxTag(e, key, r, t, seed, inst.meta.layers[0].detune + inst.meta.layers[0].dDetune, false, instId);
+            r.metaForeground = false;
+            Release.arm(e, r, instId, noteVal);
+            return;
+        }
+        if (inst.meta.type != META_TYPE_LAYERED) return;
+        Meta.Layer[] layers = new Meta.Layer[META_MAX_LAYERS];
+        int nLayers = resolveLayers(e, inst, noteVal, seedVol, layers);
+        nLayers = layersSounding(e, vi, layers, nLayers, noteVal, seedVol, -1);
+        for (int k = 0; k < nLayers; k++) {
+            Meta.Layer l = layers[k];
+            Voice r = fxVoice(e, key, vi);
+            triggerNoteSeed(e, r, pitchOf(l, noteVal), l.instIdx, vol, seed, null);
+            fxTag(e, key, r, t, seed, l.note(noteVal) - noteVal, l.fixedPitch, instId);
+            strikeLayer(e, r, l.instIdx);
+            r.pitchExcess = l.excess(noteVal);
+            r.layerMixGain = Tables.META_MIX_GAIN[l.mixOctet & 0xff];
+            if (k == 0) Release.arm(e, r, instId, noteVal);
+        }
+    }
+
+    /** What line `line` of lane vi's effector still sounds (-1: all its lines)
+     *  gives way to its next note, by the instrument's New Note Action or the
+     *  lane's. */
+    static void fxDisplace(Engine e, int vi, int line) {
+        int override = e.voices[vi].nnaOverride, n = e.bgCount;
+        for (int i = 0; i < n; i++) {
+            Voice b = e.bg[i];
+            if (b.fxSerial == 0 || !b.isLayerChild || b.fmOperator || b.sourceChannel != vi) continue;
+            if (line >= 0 && b.fxLine != line) continue;
+            b.isLayerChild = false;
+            b.layerPitchMod = 0;
+            if (b.active) releaseGhost(e, b, override >= 0 ? override : e.instruments[b.instrumentId].newNoteAction());
+        }
+    }
+
+    /** A held step's volume and pan (below 0: left alone), of voice v's note. */
+    static void fxVoiceMoved(Engine e, Voice v, double vol, double pan) {
+        Voice key = e.voices[v.sourceChannel];
+        if (vol >= 0.0) {
+            v.fxVol = vol / 255.0;
+            v.noteVolume = iclamp((int) js_round(key.noteVolume * v.fxVol), 0, e.volMax);
+            v.rowVolume = iclamp((int) js_round(key.rowVolume * v.fxVol), 0, e.volMax);
+        }
+        if (pan >= 0.0) {
+            v.layerRelPan = pan - 128.0;
+            v.notePan = Spatial.boundNotePan(e, key.notePan + v.layerRelPan);
         }
     }
 }

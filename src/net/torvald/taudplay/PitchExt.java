@@ -61,7 +61,7 @@ final class PitchExt {
     private static double extDeltaHigh(int x) { return extOctaves(x) - (x & 15) / 16.0; }
 
     /** CRC-16/CCITT-FALSE: polynomial $1021, initial value $FFFF, no reflection. */
-    private static int crc16(int crc, byte[] p, int off, int n) {
+    static int crc16(int crc, byte[] p, int off, int n) {
         for (int i = 0; i < n; i++) {
             crc ^= (p[off + i] & 0xff) << 8;
             for (int b = 0; b < 8; b++) crc = ((crc & 0x8000) != 0 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;

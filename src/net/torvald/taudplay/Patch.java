@@ -38,6 +38,8 @@ final class Patch {
      * Engine state, not file data: Inst.resetPatchTurns sets it. A uint32_t
      * in the C, so a long here. */
     long turn;
+    /** The `ILup` entry whose guard matches this patch (Loops), or null. */
+    Loops.List loops;
 
     boolean isStereo() { return hasChanBlock && chanCount == 2 && chanPtrCount >= 1; }
 

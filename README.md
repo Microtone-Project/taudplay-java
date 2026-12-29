@@ -183,8 +183,8 @@ engine, package-private.
   needs your own lock or a command queue (taudplay-libgdx's `TaudStream` is
   one).
 - **Memory.** About 10–40 MB of heap per open player, almost all of it the
-  song's own sample data (the format's 8 MB sample pool is decompressed once
-  and trimmed to its last non-zero byte). An instrument mixing chain with a
+  song's own sample data (the format's sample pool, 8 to 256 MB, is
+  decompressed once and trimmed to its last non-zero byte). An instrument mixing chain with a
   tape delay adds about 1.5 MB per channel of its bus.
 - **Allocation on the render path.** A sounding voice is an object, made when
   its note starts and left to the garbage collector when it has died away, as
@@ -247,15 +247,19 @@ audible.
   layered and FM metainstruments, OPL, PSG, formant, lyric), effect command,
   mastering chain and instrument mixing chain, and both implementations must
   render them identically — wide-cell notes with their sixteenths (65536-TET),
-  8-bit volume envelopes and pitch extensions (`IPit`, guarded and not)
+  8-bit volume envelopes, pitch extensions (`IPit`), loop lists (`ILup`),
+  release triggers (`IRel`) and lane controllers (`IMod`), guarded and not,
+  the project's own effect commands (`PEfc`),
   among them. The same `FUZZ_*` knobs as the C library's narrow it
   (`FUZZ_INSTS=opl|psg|formant|fm|layered`, `FUZZ_IMIX`, `FUZZ_IMIX_KINDS`,
   `FUZZ_LYRIC`, `FUZZ_IPIT`, `FUZZ_S9`, `FUZZ_CUTS`, `FUZZ_GLIDES`,
   `FUZZ_REPEAT`, `FUZZ_FIXED`, `FUZZ_ZFADE`, `FUZZ_ROWFX`, `FUZZ_ZONES`,
+  `FUZZ_CTL`, `FUZZ_ENVPOS`, `FUZZ_LOOPS`, `FUZZ_PLUMB`, `FUZZ_HARM`,
+  `FUZZ_RELEASE`, `FUZZ_NUMBERS`, `FUZZ_STEPS`, `FUZZ_FX`, `FUZZ_POOL`, `FUZZ_RETRIG`,
   `FUZZ_WILD`).
 
 At the time of writing all of it is bit-identical against Node 26 (V8 14.6)
-and the JS library 5.3.0 (whose engine is the C one, as WebAssembly): the
+and the JS library 6.0.0 (whose engine is the C one, as WebAssembly): the
 nineteen files of the Microtone corpus and demos (every song, whole, in both
 monitor modes — the format-3 demos with their pitch extensions and FM racks
 at their own rate, summed operators and all, among them), and hundreds of
@@ -274,7 +278,7 @@ diffed when the engine moves. Where C passes a struct by value or a pointer to
 fill, Java copies (`copyFrom`) or passes a small box; where C keeps a voice
 pool, Java lets the collector have the voices, as the JavaScript does.
 
-In step with taudplay 5.3.0 (Microtone.js 5.3.0, engine ab47ac909c4c). As in
+In step with taudplay 6.0.0 (Microtone.js 6.0.0, engine 615cb8a837de). As in
 the C library, the engine's chase (`chase.js`) is not ported: seeking is
 `seekCue`, as it is in `TaudRenderer`.
 

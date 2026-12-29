@@ -32,10 +32,26 @@ final class C {
      * samples at its default 44.1 kHz, carried as a time. */
     static final double SF_FILTER_GLIDE_SEC = 64.0 / 44100.0;
     static final double PITCH_GLIDE_FULL_RATIO = 0.014545334937523746;
+    /* How a tick's pitch move is spread over its samples (§8.8, Voice.pitchGlide). */
+    static final int PITCH_GLIDE_MOVE = 0;      /* a modulation: the budget, interval x time */
+    static final int PITCH_GLIDE_SLIDE = 1;     /* a slide's step: the whole tick */
+    static final int PITCH_GLIDE_NOTE = 2;      /* a change of note: as short as does not click */
 
-    static final int SAMPLE_BIN_TOTAL = 8388608;
+    /* The sample pool: 8, 16, 32, 64, 128 or 256 MiB, the instrument bin right
+     * after it (file format §3). SAMPLE_POOL_MIN is the pool every older file
+     * has; SAMPLE_BIN_TOTAL is the largest any may have, and so the ceiling
+     * every pool address is clamped to. */
+    static final int SAMPLE_POOL_MIN = 8388608;
+    static final int SAMPLE_BIN_TOTAL = 268435456;
     static final int INSTBIN_SIZE = 262144;
-    static final int SAMPLEINST_SIZE = SAMPLE_BIN_TOTAL + INSTBIN_SIZE;
+    static final int SAMPLEINST_SIZE = SAMPLE_POOL_MIN + INSTBIN_SIZE;
+    /** The pool size of a decompressed image `len` bytes long: the largest of
+     *  8…256 MiB that is SMALLER than the image (§3) — 8 MiB for a short one. */
+    static int imagePoolSize(int len) {
+        int n = SAMPLE_BIN_TOTAL;
+        while (n > SAMPLE_POOL_MIN && n >= len) n >>= 1;
+        return n;
+    }
     static final int NUM_VOICES = 32;
     static final int MAX_VOICES = 64;
     static final int NUM_CUES = 8192;
@@ -67,6 +83,16 @@ final class C {
     static final int NUM_INST_SLOTS = AUDITION_SLOT + 1;
 
     static final int LFO_PHASE_STEPS = 1088;
+    /* LFO waveforms (S $3x/$4x/$5x, an instrument's auto-vibrato): spec §6.2. */
+    static final int LFO_WAVE_SINE = 0;
+    static final int LFO_WAVE_RAMP_DOWN = 1;
+    static final int LFO_WAVE_SQUARE = 2;
+    static final int LFO_WAVE_RANDOM = 3;
+    static final int LFO_WAVE_RAMP_UP = 4;
+    static final int LFO_WAVE_SQUARE_UP = 5;
+    static final int LFO_WAVE_SQUARE_DOWN = 6;
+    static final int LFO_WAVE_SMOOTH_RANDOM = 7;
+    static final int LFO_WAVE_HALF = 8;
     static final int LFO_STEPS_PER_ENTRY = 17;
     static final int AUTOVIB_PHASE_STEPS = 1024;
     static final int AUTOVIB_DEPTH_MUL = 43;
@@ -79,7 +105,13 @@ final class C {
         OP_H = 0x11, OP_I = 0x12, OP_J = 0x13, OP_K = 0x14, OP_L = 0x15, OP_M = 0x16, OP_N = 0x17,
         OP_O = 0x18, OP_P = 0x19, OP_Q = 0x1a, OP_R = 0x1b, OP_S = 0x1c, OP_T = 0x1d, OP_U = 0x1e,
         OP_V = 0x1f, OP_W = 0x20, OP_X = 0x21, OP_Y = 0x22, OP_Z = 0x23,
-        OP_COLON = 0xba;
+        /* The symbols: the character + $80. The lane controllers (Control)… */
+        OP_BANG = 0xa1, OP_HASH = 0xa3, OP_DOLLAR = 0xa4, OP_PERCENT = 0xa5,
+        OP_SLASH = 0xaf,    /* …the envelope position… */
+        OP_COLON = 0xba,    /* …and the argument extension */
+        OP_AT = 0xc0, OP_CARET = 0xde,
+        /* …and the project's own effectors, a … z (Effector) */
+        OP_FX_A = 0xe1;
 
     /* Surround models and monitor modes. */
     static final int SURROUND_STEREO = 0;
@@ -92,6 +124,8 @@ final class C {
 
     /* ── instrument model ── */
     static final int ENV_POINTS = 25;
+    /** A pitch envelope at rest: node $80, as an envelope's value (node / 255). */
+    static final double PITCH_ENV_REST = 128.0 / 255.0;
     static final int CHAN_MODE_DISCRETE = 0;
     static final int CHAN_MODE_MATRIX = 1;
 
@@ -218,7 +252,11 @@ final class C {
     /* ── instrument mixing chains ── */
     static final int IMX_ITRM = 0, IMX_EXPD = 1, IMX_EQU1 = 2, IMX_DEQ1 = 3, IMX_TSH1 = 4, IMX_COMP = 5,
         IMX_EQU2 = 6, IMX_DEQ2 = 7, IMX_UNIS = 8, IMX_SATU = 9, IMX_DLAY = 10, IMX_VERB = 11,
-        IMX_LIMI = 12, IMX_MXTL = 13, IMX_KINDS = 14;
+        IMX_LIMI = 12, IMX_MXTL = 13, IMX_HARM = 14, IMX_KINDS = 15;
+    /** The harmonic filter is not in the pipeline: it runs on each voice, ahead
+     *  of the bus (Imix.harmProcess), and is numbered after its pieces. */
+    static final int IMX_PIPE_LEN = IMX_HARM;
+    static final int IMX_HARM_MAX = 128;
     static final int IMX_EQ_MAX_BANDS = 8;
     static final int IMX_COMP_MAX_BANDS = 6;
     static final int IMX_TSH_MAX_BANDS = 6;

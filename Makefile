@@ -71,6 +71,32 @@ check: all tests
 	FUZZ_ZFADE=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 4 8
 	FUZZ_ROWFX=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
 	FUZZ_ZONES=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_CTL=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_CTL=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_ENVPOS=1 JS=$(JS) sh tests/fuzz.sh 1 6 8
+	FUZZ_ENVPOS=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_ENVPOS=1 FUZZ_INSTS=fm JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_LOOPS=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_PLUMB=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_PLUMB=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_LOOPS=1 FUZZ_PLUMB=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_HARM=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_HARM=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_RELEASE=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_NUMBERS=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_NUMBERS=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_NUMBERS=1 FUZZ_ZONES=1 FUZZ_PLUMB=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_NUMBERS=1 FUZZ_RELEASE=1 JS=$(JS) sh tests/fuzz.sh 1 10 8
+	FUZZ_NUMBERS=1 FUZZ_LYRIC=1 FUZZ_INSTS=formant JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_STEPS=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_STEPS=1 FUZZ_RELEASE=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_FX=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_FX=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 6 8
+	FUZZ_FX=1 FUZZ_INSTS=layered FUZZ_RELEASE=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_FX=1 FUZZ_INSTS=fm JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_FX=1 FUZZ_INSTS=formant FUZZ_LYRIC=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_FX=1 FUZZ_CTL=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_POOL=1 JS=$(JS) sh tests/fuzz.sh 1 2 8
 
 clean:
 	rm -rf build tests/out

@@ -8,7 +8,13 @@
 // interrupts, mastering, instrument mixing chains (IMix, valid and not),
 // lyric instruments (ILyr, valid and not), wide-cell notes with sixteenths
 // (65536-TET), 8-bit volume envelopes and pitch extensions (IPit, guarded
-// and not).
+// and not); with FUZZ_CTL=1 lane controllers and what instruments make of
+// them (IMod, IRel), with FUZZ_RELEASE=1 notes let go and then bent, with FUZZ_LOOPS=1 sample loop lists (ILup), with
+// FUZZ_PLUMB=1 the plumbing commands (Z $Dxxx), with FUZZ_HARM=1 harmonic
+// filters and layers with chains of their own, with FUZZ_NUMBERS=1 notes
+// without an instrument number and numbers without a note, with FUZZ_STEPS=1 quick
+// portamentos and arpeggios that go down, with FUZZ_FX=1 the project's own
+// effect commands (PEfc), with FUZZ_POOL=1 a sample pool of 16 or 32 MiB.
 //
 //   node tests/gen_fuzz.mjs <microtone-taudplay> SEED OUT.taud
 //
@@ -28,6 +34,17 @@ const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return
 const ri = (lo, hi) => lo + Math.floor(rnd() * (hi - lo + 1));
 const pick = (a) => a[Math.floor(rnd() * a.length)];
 const chance = (p) => rnd() < p;
+// The overlay knobs' own stream: what they draw never moves the song's.
+let ctlSeed = (Math.imul(+seedArg >>> 0, 0x9e3779b1) ^ 0x422) >>> 0;
+const crnd = () => { ctlSeed = (Math.imul(ctlSeed, 1664525) + 1013904223) >>> 0; return ctlSeed / 4294967296; };
+const cri = (lo, hi) => lo + Math.floor(crnd() * (hi - lo + 1));
+const cpick = (a) => a[Math.floor(crnd() * a.length)];
+const cchance = (p) => crnd() < p;
+// FUZZ_LOOPS, FUZZ_HARM, FUZZ_PLUMB, FUZZ_RELEASE: below, where each is laid on.
+const denseLoops = process.env.FUZZ_LOOPS === "1";
+const denseHarm = process.env.FUZZ_HARM === "1";
+const densePlumb = process.env.FUZZ_PLUMB === "1";
+const denseRelease = process.env.FUZZ_RELEASE === "1";
 
 const variant = +seedArg % 4;          // 0: v2 stereo, 1: v2 64-lane, 2: v3 planar, 3: v3 spatial
 const wide = variant >= 2;
@@ -48,11 +65,16 @@ const REPEAT_NOTES = [0x3355, 0x4000, 0x4abc, 0x5123];
 const REPEAT_FINE = new Map([[0x3355, 9], [0x4000, 0], [0x4abc, 8], [0x5123, 3]]);
 
 // ── sample pool ──
-const SAMPLEBIN = 8388608, INSTBIN = 262144;
+// FUZZ_POOL=1: a pool of 16 MiB (odd seeds) or 32 (file format §3), the first
+// three samples at its start and the others at its far end. Nothing is drawn
+// for it.
+const densePool = process.env.FUZZ_POOL === "1";
+const SAMPLEBIN = !densePool ? 8388608 : (+seedArg & 1) !== 0 ? 16777216 : 33554432, INSTBIN = 262144;
 const image = new Uint8Array(SAMPLEBIN + INSTBIN);
 const samples = [];
 let poolPos = 16;
 function addSample(len, fn) {
+  if (densePool && samples.length === 3) poolPos = SAMPLEBIN - 3000000;
   const ptr = poolPos;
   for (let i = 0; i < len; i++) image[ptr + i] = Math.max(0, Math.min(255, Math.round(127.5 + 127.5 * fn(i, len))));
   poolPos += len + ri(0, 64);
@@ -399,6 +421,7 @@ for (const idx of [...sampleInsts.slice(0, 10), oplInsts[0], psgInsts[0], forman
   const n = denseZones ? ri(2, 5) : ri(1, 3);
   const bytes = [];
   const pitch = [];   // each patch's three pitch words, for an IPit guard
+  const smp = [];     // …and its sample fields, for an ILup one
   for (let k = 0; k < n; k++) {
     const s = samples[ri(0, samples.length - 1)], s2 = samples[ri(0, samples.length - 1)];
     const len = Math.min(s.len, s2.len);
@@ -411,6 +434,7 @@ for (const idx of [...sampleInsts.slice(0, 10), oplInsts[0], psgInsts[0], forman
       extra: chance(0.5), sf: chance(0.5), fade: ri(0, 200), cut: ri(0, 0xffff), res: ri(0, 0x3ff), atten: ri(0, 255),
       vol: chance(0.3), chan: chance(0.4), chanMode: ri(0, 1), ptr2: s2.ptr,
     };
+    if ((denseLoops || denseHarm) && cchance(0.7)) pr.chan = true;     // stereo zones for both
     if (denseZones) {
       pr.ps = pick([0, 0, 0x3000, 0x4800]);
       [pr.vs, pr.ve] = pick([[0, 63], [0, 63], [0, 31], [20, 63]]);
@@ -418,8 +442,9 @@ for (const idx of [...sampleInsts.slice(0, 10), oplInsts[0], psgInsts[0], forman
     }
     bytes.push(...patchRecord(pr));
     pitch.push([pr.ps, pr.pe, pr.detune & 0xffff]);
+    smp.push([pr.ptr, pr.len, pr.play, pr.ls, pr.le, pr.loop]);
   }
-  ixmp.push({ inst: idx, count: n, bytes, pitch, mode: denseZones ? ri(0, 3) : 0 });
+  ixmp.push({ inst: idx, count: n, bytes, pitch, smp, mode: denseZones ? ri(0, 3) : 0 });
 }
 
 // ── patterns ──
@@ -462,6 +487,261 @@ const rowFx = () => {
   return glideFx();
 };
 const cutArg = () => pick([0x7000, 0x7000, 0x7000, 0x7100, 0x7200, 0x7300, 0x7300, 0x7300, 0x7400, 0x7500, 0x7600]);
+// FUZZ_CTL=1: six rows in ten carry a lane controller command (! @ # $ % ^,
+// opcodes $A1 $C0 $A3 $A4 $A5 $DE; $FF and invalid bytes among the values), a
+// wide-cell song a second one or its `:` beside it, a quarter of the notes are
+// key-offs, and the instruments get IMod entries (below) and release
+// instruments. Pair it with FUZZ_INSTS=layered, whose layers the conditions
+// gate. Everything is drawn from a random stream of its own and laid over the
+// song, so a seed without it is the song it always was.
+// FUZZ_RELEASE=1 (it brings FUZZ_CTL's IMod and IRel, not its rows): a third of
+// the rows start a phrase — a note, its key-off, then a G or L with a note and no
+// instrument on the lane it left quiet, and an E or F — so that a release that
+// still rings is bent; and layered instruments take a modulation wheel that
+// moves into and out of their layers' triggers.
+const denseCtl = process.env.FUZZ_CTL === "1" || denseRelease;
+function overlayReleases(p) {
+  for (let r = 0; r + 4 < ROWS; r++) {
+    if (!cchance(0.3)) continue;
+    const put = (k, note, inst, op, arg) => {
+      const o = (r + k) * cellBytes;
+      w16(p, o, note); p[o + 2] = inst; p[o + 5] = op; w16(p, o + 6, arg);
+      if (wide) { p[o + 10] = 0; w16(p, o + 11, 0); }
+    };
+    const inst = cpick([...sampleInsts, 30, 30, 31, 31]);
+    put(0, cri(0x3800, 0x6000), inst, 0, 0);
+    if (inst >= 30) put(1, 0, 0, 0xa1, (cpick([0, 64, 127, cri(0, 127)]) << 8) | cpick([0, 64, 127]));
+    else put(1, 1, 0, 0, 0);
+    put(2, cri(0x3800, 0x6000), 0, cpick([0x10, 0x10, 0x15]), cri(1, 0x3ff));
+    put(3, 0, 0, cpick([0x0e, 0x0f, 0xa1]), cchance(0.3) ? 0xf000 | cri(1, 0xff) : cri(1, 0x100));
+    r += 3;
+  }
+  return p;
+}
+const ctlByte = () => (cchance(0.25) ? 0xff : cchance(0.05) ? cri(0x80, 0xfe) : cpick([0, 63, 64, 127, cri(0, 127), cri(0, 127)]));
+const ctlArg = (op) => (op === 0xde ? (cpick([0, 1, 2, cri(0, 9), 0xff]) << 8) : ctlByte() << 8) | ctlByte();
+const ctlOp = () => cpick([0xa1, 0xc0, 0xa3, 0xa3, 0xa3, 0xa4, 0xa5, 0xde]);
+function overlayControllers(p) {
+  for (let r = 0; r < ROWS; r++) {
+    const o = r * cellBytes;
+    if ((p[o] | p[o + 1]) !== 0 && cchance(0.25)) { w16(p, o, 1); p[o + 2] = 0; }
+    if (!cchance(0.6)) continue;
+    const op = ctlOp();
+    p[o + 5] = op;
+    w16(p, o + 6, ctlArg(op));
+    if (wide && cchance(0.6)) {
+      const op2 = cchance(0.5) ? 0xba : ctlOp();
+      p[o + 10] = op2;
+      w16(p, o + 11, ctlArg(op2));
+    }
+  }
+  return p;
+}
+// FUZZ_ENVPOS=1: half the rows carry `/` ($AF), the envelopes put on a node
+// each — $FF, and numbers past the last node, among them — a wide-cell song
+// with a `:` beside it, or an S $7x that stops or starts an envelope, or a note
+// delay. Laid over the song from a random stream of its own, as FUZZ_CTL is.
+const denseEnvPos = process.env.FUZZ_ENVPOS === "1";
+const nodeByte = () => (cchance(0.25) ? 0xff : cchance(0.1) ? cri(25, 0xfe) : cri(0, 8));
+const nodeArg = () => (nodeByte() << 8) | nodeByte();
+function overlayEnvPositions(p) {
+  for (let r = 0; r < ROWS; r++) {
+    const o = r * cellBytes;
+    if (!cchance(0.5)) continue;
+    const slots = wide && cchance(0.3) ? [o + 10, o + 5] : [o + 5, o + 10];
+    p[slots[0]] = 0xaf;
+    w16(p, slots[0] + 1, nodeArg());
+    if (!wide || cchance(0.2)) continue;
+    const beside = cpick([[0xba, nodeArg()], [0xba, nodeArg()], [0x1c, 0x7000 | (cri(7, 14) << 8)], [0x1c, 0xd000 | (cri(0, 5) << 8)], [0xaf, nodeArg()]]);
+    p[slots[1]] = beside[0];
+    w16(p, slots[1] + 1, beside[1]);
+  }
+  return p;
+}
+// FUZZ_PLUMB=1: the plumbing commands — the glide's pause (Z $D000), the row's
+// instrument without a strike ($D100, half the time beside a glide), instrument
+// numbers that wait for the loop's end and stop doing so ($D111, $D110), the
+// envelopes at a tick ($DFxx), a strike that keeps them ($DFFF), one no player
+// knows — with the oscillators' eight waveforms (S $3x…$5x, half a cycle on and
+// the wide vibrato among them), the envelopes' stops and starts (S $77…$7E), Q, and instrument numbers alone on their row. Of
+// the records, six in ten make the fade-out wait for the volume envelope (byte
+// 173 bit 5), and three in ten have a filter envelope that stands wide open at
+// times, over a cutoff at its top and no resonance. Laid over the song from the stream FUZZ_CTL uses.
+const plumbArg = () => cpick([0xd000, 0xd100, 0xd100, 0xd100, 0xd110, 0xd111, 0xd111, 0xd111, 0xdf00, 0xdf00 | cri(1, 40),
+  0xdfff, 0xdfff, 0xd000 | cri(0, 0xfff)]);
+const waveFx = () => cpick([[0x1c, (cri(3, 5) << 12) | cri(0, 0xfff)], [0x1c, (cri(3, 5) << 12) | cri(0, 0xfff)],
+  [0x1c, 0x7000 | (cri(7, 14) << 8)], [0x1c, 0x7000 | (cri(7, 14) << 8)], [0x11, cri(0, 0xffff)], [0x1b, cri(0, 0xffff)], [0x22, cri(0, 0xffff)], [0x1a, cri(0, 255) << 8], [0x1a, cri(1, 15) << 8]]);
+function overlayPlumbing(p) {
+  for (let r = 0; r < ROWS; r++) {
+    const o = r * cellBytes;
+    if ((p[o] | p[o + 1]) === 0 && cchance(0.2)) p[o + 2] = cpick(sampleInsts);
+    if (!cchance(0.55)) continue;
+    const plumb = cchance(0.6);
+    const [op, arg] = plumb ? [0x23, plumbArg()] : waveFx();
+    if (!wide) { p[o + 5] = op; w16(p, o + 6, arg); continue; }
+    p[o + 10] = op;
+    w16(p, o + 11, arg);
+    if (cchance(0.5)) { p[o + 5] = plumb ? cpick([0x10, 0x10, 0x15, 0x1a]) : 0x23; w16(p, o + 6, plumb ? cri(0, 0x3ff) : plumbArg()); }
+  }
+  return p;
+}
+// FUZZ_NUMBERS=1: a third of the rows start a phrase about whose instrument a
+// note plays and which of its patches — a note and then one without a number; a
+// number alone, or beside a key-off, a cut, a fade or an interrupt, and then a
+// note without one; a note slid far off its key and its instrument named again,
+// alone, beside a glide or beside its key-off; with FUZZ_PLUMB=1 a glide whose
+// instrument waits for the loop's end (Z $D111), named again once it is in.
+// Metainstruments are half of the instruments, and FUZZ_RELEASE's release
+// instruments FM racks too. And
+// every pattern has S $B0 on row 8 and, on row 11, S $Bx, S $Ex or (a wide
+// cell) both, so that a loop meets a pattern delay on its row. Pair it with
+// FUZZ_ZONES, FUZZ_RELEASE, FUZZ_PLUMB, or FUZZ_LYRIC=1 FUZZ_INSTS=formant.
+// Laid over the song from the stream FUZZ_CTL uses.
+const denseNumbers = process.env.FUZZ_NUMBERS === "1";
+function overlayNumbers(p) {
+  const insts = process.env.FUZZ_INSTS ? instChoices : [...oplInsts, ...psgInsts, ...formantInsts];
+  const any = () => (cchance(0.5) && !process.env.FUZZ_INSTS ? cri(0, 1) * 10 + cri(30, 33)
+    : cchance(0.6) && !process.env.FUZZ_INSTS ? cri(1, 10) : cpick(insts));
+  const note = () => cri(0x3000, 0x6800);
+  const quiet = (o) => { if (wide) p[o + 8] |= 0x30; else p[o + 3] |= 0xc0; p[o + 3] &= wide ? 0 : 0xc0; };
+  const put = (r, n, inst, op = 0, arg = 0) => {
+    const o = r * cellBytes;
+    w16(p, o, n); p[o + 2] = inst; p[o + 5] = op; w16(p, o + 6, arg);
+    if (cchance(0.6)) quiet(o);
+  };
+  for (let r = 0; r + 5 < ROWS; r++) {
+    if (!cchance(0.33)) continue;
+    const kind = cri(0, densePlumb ? 5 : 3), a = any();
+    if (kind === 0) {
+      put(r, note(), a, ...(cchance(0.4) ? [0x1c, 0xf000 | cri(0x40, 0xff)] : []));
+      put(r + 1, note(), 0);
+      r += 1;
+    } else if (kind === 1) {
+      put(r, note(), a);
+      put(r + 1, 0, any());
+      put(r + 2, note(), 0);
+      r += 2;
+    } else if (kind === 2) {
+      put(r, note(), a);
+      put(r + 1, cpick([1, 1, 1, 2, 3, 4, cri(0x10, 0x1f)]), any());
+      put(r + 2, note(), 0);
+      r += 2;
+    } else if (kind > 3) {
+      const s = cri(1, 10);
+      put(r, note(), cri(1, 10), 0x23, 0xd111);
+      put(r + 1, note(), s, 0x10, cri(0, 0x300));
+      put(r + 2, 0, 0); put(r + 3, 0, 0);
+      put(r + 4, 0, s, ...(cchance(0.5) ? [0x23, 0xd110] : []));
+      r += 4;
+    } else {
+      const s = process.env.FUZZ_INSTS ? a : cri(1, 10);
+      put(r, note(), s);
+      put(r + 1, 0, 0, cri(0x0e, 0x0f), cri(0x200, 0x900));
+      if (cchance(0.5)) put(r + 2, 0, cchance(0.7) ? s : cri(1, 10));
+      else put(r + 2, note(), cchance(0.7) ? s : cri(1, 10), 0x10, cri(0, 0x300));
+      put(r + 3, cchance(0.4) ? 1 : 0, cchance(0.6) ? s : 0);
+      r += 3;
+    }
+  }
+  const at = (r, slot, arg) => { const o = r * cellBytes + (slot ? 10 : 5); p[o] = 0x1c; w16(p, o + 1, arg); };
+  at(8, 0, 0xb000);
+  const loop = 0xb000 | (cri(1, 3) << 8), delay = 0xe000 | (cri(1, 2) << 8), which = cri(0, 2);
+  at(11, 0, which === 0 ? loop : delay);
+  if (wide && which === 2) at(11, 1, loop);
+  return p;
+}
+// FUZZ_STEPS=1: how a pitch step is spread over its tick (engine spec §8.8). Half
+// the rows start a phrase: a note, and one or two portamentos whose speed is a
+// share of the way, most of them near the two thirds that make a change of note
+// of one, the second at times before the first is there; an arpeggio, short or
+// (a wide cell) long, whose offsets go down as often as up, or a glissando, and
+// on the row after it a slide, a fine slide, a vibrato or nothing. The song's
+// tone mode is any of the three, for a portamento counts in hertz in one. Pair
+// it with FUZZ_RELEASE=1, whose releases follow such portamentos. Laid over the
+// song from the stream FUZZ_CTL uses.
+const denseSteps = process.env.FUZZ_STEPS === "1";
+function overlaySteps(p, tone) {
+  const hz = (n) => 261.6255653005986 * 2 ** ((n - 0x5000) / 4096);
+  const put = (r, n, inst, op = 0, arg = 0, op2 = 0, arg2 = 0) => {
+    const o = r * cellBytes;
+    w16(p, o, n); p[o + 2] = inst; p[o + 5] = op; w16(p, o + 6, arg);
+    if (wide) { p[o + 8] = (p[o + 8] & 0x8f) | 0x30; p[o + 3] = 0; p[o + 10] = op2; w16(p, o + 11, arg2); } else p[o + 3] = 0xc0;
+  };
+  const share = () => cpick([0.5, 0.6, 0.64, 0.66, 0.6667, 0.67, 0.69, 0.75, 0.9, 1, cri(20, 110) / 100]);
+  const speed = (a, b) => Math.min(0xffff, Math.max(1, Math.round((tone === 2 ? Math.abs(hz(b) - hz(a)) : Math.abs(b - a)) * share())));
+  const offset = () => (cchance(0.5) ? cri(1, 0x1400) : 0x10000 - cri(1, 0x1400));
+  const after = () => cpick([[], [], [0x0e, cri(1, 0x80)], [0x0f, cri(1, 0x80)], [0x0f, 0xf000 | cri(1, 0x200)], [0x0e, 0xf000 | cri(1, 0x200)], [0x11, 0x3000 | cri(1, 0xff)]]);
+  for (let r = 0; r + 4 < ROWS; r++) {
+    if (!cchance(0.5)) continue;
+    const inst = cpick([cri(1, 10), cri(1, 10), cri(30, 33), cri(40, 43)]);
+    const a = cri(0x3800, 0x6000), b = a + cpick([-1, 1]) * cri(0x40, 0x1800), c = b + cpick([-1, 1]) * cri(0x40, 0x1800);
+    put(r, a, inst);
+    if (cchance(0.65)) {
+      put(r + 1, b, 0, 0x10, speed(a, b));
+      if (cchance(0.7)) { put(r + 2, c, 0, 0x10, speed(b, c)); r++; }
+      r += 1;
+    } else {
+      if (cchance(0.25)) put(r + 1, 0, 0, 0x1c, cpick([0x1100, 0x1000]));
+      else if (wide && cchance(0.8)) put(r + 1, 0, 0, 0x13, cchance(0.1) ? 0 : offset(), 0xba, cchance(0.1) ? 0 : offset());
+      else put(r + 1, 0, 0, 0x13, cri(0, 0x1010));
+      put(r + 2, 0, 0, ...after());
+      r += 2;
+    }
+  }
+  return p;
+}
+// FUZZ_FX=1: effectors, the commands a … z (engine spec §5.12; the section is
+// written below). A third of the rows start a phrase: a note beside a letter, a
+// quarter of them without a number, and on up to four rows after it what may
+// come to a key: the letter again with another argument or another letter, alone
+// or beside a note, a key-off, a cut or a fade, a slide, a vibrato, a glide, a
+// retrigger, a tremor, a past-note action, S $Cx, the sustain pedal, a plain note,
+// or a run of the letters that only move the note, more of them than one holds.
+// In a wide cell the letter stands in either slot. Of the letters a … j one or two
+// are not in the file, and g … j play nothing of their own.
+// Pair it with FUZZ_INSTS, FUZZ_RELEASE, FUZZ_ZONES, FUZZ_LYRIC=1
+// FUZZ_INSTS=formant. Laid over the song from the stream FUZZ_CTL uses.
+const denseFx = process.env.FUZZ_FX === "1";
+const FX_KEYS = [0x4000, 0x4abc, 0x5000];     // half the notes: some chords are for these
+function overlayEffectors(p) {
+  const any = () => (process.env.FUZZ_INSTS ? cpick(instChoices) : cchance(0.55) ? cri(1, 10) : cpick(instChoices));
+  const note = () => (cchance(0.5) ? cpick(FX_KEYS) : cri(0x3000, 0x6400));
+  const letter = () => 0xe1 + cri(0, 9), arg = () => cpick([0, 0xffff, cri(0, 0xffff), cri(0, 0xffff)]);
+  const put = (r, n, inst, op, a) => {
+    const o = r * cellBytes, slot = op >= 0xe1 && wide && cchance(0.4) ? 10 : 5;
+    w16(p, o, n); p[o + 2] = inst;
+    p[o + slot] = op; w16(p, o + slot + 1, a);
+    if (cchance(0.6)) { if (wide) p[o + 8] |= 0x30; else p[o + 3] |= 0xc0; p[o + 3] &= wide ? 0 : 0xc0; }
+  };
+  for (let r = 0; r + 5 < ROWS; r++) {
+    if (!cchance(0.35)) continue;
+    const fx = letter();
+    put(r, note(), cchance(0.75) ? any() : 0, fx, arg());
+    for (let n = cri(0, 4); n > 0; n--) {
+      r++;
+      switch (cri(0, 14)) {
+        case 0: case 1: put(r, 0, 0, fx, arg()); break;
+        case 2: put(r, 0, 0, letter(), arg()); break;
+        case 3: put(r, note(), cchance(0.5) ? any() : 0, fx, arg()); break;
+        case 4: put(r, cpick([1, 1, 2, 3, 4]), 0, 0, 0); break;
+        case 5: put(r, 0, 0, cpick([0x0e, 0x0f, 0x0d, 0x17]), cri(1, 0x300)); break;
+        case 6: put(r, 0, 0, cpick([0x11, 0x1b, 0x12, 0x22, 0x13]), cri(0, 0x7fff)); break;
+        case 7: put(r, note(), 0, 0x10, cri(0, 0x400)); break;
+        case 8: put(r, 0, 0, 0x1a, cri(0, 255) << 8 | cri(1, 4) << 8); break;
+        case 9: put(r, 0, 0, 0x1c, 0x7000 | cri(0, 6) << 8); break;
+        case 10: put(r, note(), any(), 0, 0); break;
+        case 11: put(r, 0, 0, 0x1c, 0xc000 | cri(0, 3) << 8); break;
+        case 12: put(r, 0, 0, 0xa3, 0xff00 | cpick([127, 127, 64, 0])); break;
+        case 13: for (let k = 0; k < 5 && r + 5 < ROWS; k++) put(r++, 0, 0, 0xe7 + (cri(0, 1) + k) % 4, arg()); break;
+        default: put(r, 0, cchance(0.3) ? any() : 0, 0, 0);
+      }
+    }
+  }
+  return p;
+}
+// FUZZ_LOOPS=1: a tenth more of the rows are key-offs, and the sample
+// instruments and their patches — most of them stereo — get loop lists (ILup,
+// below).
 const EFFECTS = [
   [0x01, () => (pick([0, 1, 2, 4, 8, 12, 16, 20, 5, 9]) << 8)],
   [0x02, () => ri(0, 0xffff)], [0x03, () => ri(0, 0xffff)],
@@ -707,7 +987,18 @@ const nSongs = ri(1, 2);
 for (let s = 0; s < nSongs; s++) {
   const nPats = ri(3, 8);
   const pats = [];
-  for (let k = 0; k < nPats; k++) pats.push(makePattern());
+  const tone = denseSteps ? cpick([0, 1, 2, 2]) : 0;
+  for (let k = 0; k < nPats; k++) {
+    let p = denseCtl && !denseRelease ? overlayControllers(makePattern()) : makePattern();
+    if (denseRelease) p = overlayReleases(p);
+    if (denseLoops || denseHarm) for (let r = 0; r < ROWS; r++) if (p[r * cellBytes + 2] !== 0 && cchance(0.4)) p[r * cellBytes + 2] = cri(1, 10);
+    if (densePlumb) p = overlayPlumbing(p);
+    if (denseLoops) for (let r = 0; r < ROWS; r++) if (cchance(0.12)) { w16(p, r * cellBytes, 1); p[r * cellBytes + 2] = 0; }
+    if (denseNumbers) p = overlayNumbers(p);
+    if (denseSteps) p = overlaySteps(p, tone);
+    if (denseFx) p = overlayEffectors(p);
+    pats.push(denseEnvPos ? overlayEnvPositions(p) : p);
+  }
   const nCues = ri(3, 6);
   const chans = lanes64 ? 64 : 32;
   const stride = chans * 2;
@@ -725,6 +1016,72 @@ for (let s = 0; s < nSongs; s++) {
   songs.push({ pats, cues, nPats, nCues, bpm: chance(0.25) ? ri(537, 1048) : ri(80, 200), tick: ri(3, 8),
     flags: pick([0, 0, 1, 2, 4, 8, 12, 16, 20]), gv: ri(64, 255), mv: ri(64, 255),
     tuneNote: pick([0, 0xa000, 0x5000]), tuneFreq: pick([0, 8363, 261.6255653005986, 440]) });
+  if (denseSteps) songs[s].flags = (songs[s].flags & ~3) | tone;
+}
+
+// FUZZ_FX=1: a third of the sampled instruments have no volume envelope and no
+// fade-out, which an effector's gate must cut, and half of those are one-shots,
+// which it must not.
+if (denseFx) for (const idx of sampleInsts) if (cchance(0.35)) {
+  const b = rec(idx);
+  b[16] &= ~0x20; b[172] = 0; b[173] &= 0xf0;
+  if (cchance(0.5)) b[14] |= 3;
+}
+if (densePlumb) for (const idx of [...sampleInsts, ...oplInsts, ...psgInsts, ...formantInsts]) if (cchance(0.6)) rec(idx)[173] |= 0x20;
+// …and two of the layered instruments begin with a layer that is soon out of
+// sample, whose note's other layers a Q must find again.
+if (densePlumb) {
+  const b = rec(20), s = samples[3];
+  w32(b, 0, s.ptr); w16(b, 4, s.len); w16(b, 6, 44100); w16(b, 8, 0);
+  b[14] = (b[14] & ~7) | (cchance(0.5) ? 3 : 0);
+  for (const idx of [30, 32]) { rec(idx)[4] = 20; rec(idx)[12] = 0; rec(idx)[13] = 63; }
+}
+if (densePlumb) for (const idx of sampleInsts) if (idx !== 20 && cchance(0.3)) {
+  const b = rec(idx);
+  b[173] &= ~0x10; b[182] = 0xff; b[183] = 0xff; b[251] = b[252] = 0;
+  w16(b, 19, envWord({ bit7: true, loop: true, start: 0, end: 3 })); w16(b, 193, 0);
+  for (let k = 0; k < 6; k++) { b[121 + 2 * k] = k & 1 ? cri(40, 255) : 255; b[122 + 2 * k] = cri(5, 40); }
+}
+
+// FUZZ_HARM=1: the song's chains are these instead (engine spec §12.4). Eight
+// blocks, most with a harmonic filter — amounts from a removal to +24 dB, up to
+// the 128 harmonics a payload can hold, stretched, detuned, any width, a recipe
+// behind them, now and then a count that disagrees with the length — some
+// with a unison whose LFOs glide at random (waveform 6) and a trim; and most
+// sampled instruments, layered ones and racks name one, so that a layer's
+// voice passes through its own chain and then the named instrument's.
+if (denseHarm) {
+  const cf = (lo, hi) => lo + (hi - lo) * crnd();
+  const harm = () => {
+    const n = cpick([0, 1, 2, 3, cri(1, 24), cri(1, 24), 128]);
+    const recipe = Array.from({ length: cri(0, 9) }, () => cri(32, 126));
+    const b = new Uint8Array(22 + 4 * n + recipe.length);
+    const dv = new DataView(b.buffer);
+    b[0] = cchance(0.08) ? 0x80 : 0;
+    b[1] = cchance(0.5) ? 0 : cri(0, 255);
+    b[4] = n;
+    dv.setFloat32(8, cchance(0.1) ? cf(-1, 20) : cf(0.2, 3), true);
+    dv.setFloat32(12, cchance(0.5) ? 0 : cf(0, 0.01), true);
+    dv.setFloat32(16, cchance(0.5) ? 0 : cf(-1300, 1300), true);
+    for (let k = 0; k < n; k++) {
+      dv.setFloat32(20 + 4 * k, cchance(0.35) ? -Infinity : cchance(0.2) ? 0 : cchance(0.03) ? NaN : cf(-100, 26), true);
+    }
+    w16(b, 20 + 4 * n, recipe.length);
+    b.set(recipe, 22 + 4 * n);
+    if (cchance(0.04)) b[4] ^= 1;
+    return b;
+  };
+  const lfo = () => { const sync = cchance(0.4);
+    return { wave: cchance(0.7) ? 6 : cri(0, 5), retrigger: cchance(0.5), sync, rate: sync ? cri(1 << 16, 64 << 16) : cri(655, 12 << 16), depth: crnd() }; };
+  imixSection.length = 0;
+  for (let id = 1; id <= 8; id++) {
+    const equipment = {};
+    if (cchance(0.4)) equipment.unis = { bypass: false, folded: false, dry: 0, voices: cri(2, 8), detune: cf(0, 60), width: crnd(), spacing: 0, detuneLfo: lfo(), widthLfo: lfo() };
+    if (cchance(0.5)) equipment.itrm = { bypass: false, folded: false, dry: 0, gainDb: cf(-12, 3) };
+    imixSection.push(...IMX.buildImixBlock({ id, enabled: cchance(0.92), bus: cchance(0.4), order: 0, equipment,
+      unknown: cchance(0.8) ? [{ fourcc: "harm", bytes: harm() }] : [] }));
+  }
+  for (const idx of [...sampleInsts, 30, 31, 32, 33, 40, 41, ...oplInsts, ...formantInsts]) rec(idx)[255] = cchance(0.75) ? cri(1, 8) : 0;
 }
 
 // ── assemble ──
@@ -929,6 +1286,215 @@ if (process.env.FUZZ_IPIT !== "0" && chance(process.env.FUZZ_IPIT ? 1 : 0.5)) {
   if (chance(0.08)) bytes.push(...entry(pick(sampleInsts), 0x24, 0, [[0, 0, 0]]));   // reserved flag: the read ends
   if (chance(0.08)) bytes.push(...entry(pick(sampleInsts), 0x10, 0, [[5, 0, 1, 2]]));   // a group cut off
   sec("IPit", Uint8Array.from(bytes));
+}
+
+// ── lane controllers (IMod, file format §9.25) and release triggers (IRel) ──
+// FUZZ_CTL=1 only. Conditions and routes over whole and partial pitch and
+// volume ranges, triggers, a kind and a source no reader knows; a tenth of the
+// guards wrong, an instrument named twice, now and then a reserved bit or a
+// cut-off entry that ends the read.
+if (denseCtl) {
+  const names = Array.from({ length: 200 }, (_, i) => (i === 0 ? "" : `i${i}`));
+  sec("INam", new TextEncoder().encode(names.join("\x1e")));
+  const crc = (s) => {
+    let c = 0xffff;
+    for (const x of new TextEncoder().encode(s)) {
+      c ^= x << 8;
+      for (let k = 0; k < 8; k++) c = ((c & 0x8000) !== 0 ? (c << 1) ^ 0x1021 : c << 1) & 0xffff;
+    }
+    return c;
+  };
+  const le = (w) => [w & 0xff, (w >>> 8) & 0xff];
+  const amount = (kind) => ({ 1: () => cri(-2400, 2400), 2: () => cri(-200, 200), 3: () => cri(-600, 120), 4: () => cri(-1000, 1000),
+    5: () => cri(-9600, 9600), 6: () => cri(-200, 400), 7: () => cri(-1200, 1200) }[kind] ?? (() => 0))() & 0xffff;
+  const item = () => {
+    const cond = cchance(0.4), kind = cond ? 0 : cchance(0.04) ? cri(8, 20) : cri(1, 7);
+    const trigger = cond && cchance(0.25);
+    const src = cchance(0.03) ? cri(6, 100) : cchance(0.35) ? 4 : cri(0, 5);
+    const lo = cpick([0, 0, 1, 64, cri(0, 127)]);
+    const nLo = cchance(0.6) ? 0 : cri(0x3000, 0x6000), vLo = cchance(0.7) ? 0 : cri(0, 40);
+    return [kind, src | (trigger ? 0x80 : 0), cond ? lo : cri(0, 15), cond ? cpick([127, cri(lo, 127), 63 < lo ? 127 : 63]) : 0,
+      cpick([0, 0, 0, 64, 127, cri(0, 127)]), 0, ...le(cond ? 0 : amount(kind)),
+      ...le(kind === 2 ? cpick([0, cri(1, 4000)]) : trigger ? cpick([0, cri(0x3000, 0x7000)]) : 0),
+      ...le(nLo), ...le(nLo === 0 && cchance(0.8) ? 0xffff : cri(nLo, 0x7000)), vLo, cchance(0.7) ? 63 : cri(vLo, 63)];
+  };
+  const entry = (id, n, guard, version = 0) => [...le(id), ...le(guard), version, 0, ...le(n), ...Array.from({ length: n }, item).flat()];
+  const bytes = [];
+  for (const id of [...sampleInsts, 30, 31, 34, 40, ...oplInsts.slice(0, 1), ...formantInsts.slice(0, 1)]) {
+    if (cchance(0.25)) continue;
+    bytes.push(...entry(id, cri(1, 6), crc(`i${id}`) ^ (cchance(0.1) ? 1 << cri(0, 15) : 0)));
+    if (cchance(0.05)) bytes.push(...entry(id, 2, crc(`i${id}`)));
+  }
+  const tail = crnd();
+  if (tail < 0.1) bytes.push(...entry(sampleInsts[0], 1, crc(`i${sampleInsts[0]}`), 1));
+  else if (tail < 0.2) bytes.push(...entry(sampleInsts[0] | 0x400, 1, 0));
+  else if (tail < 0.3) bytes.push(...entry(sampleInsts[0], 3, 0).slice(0, cri(1, 40)));
+  sec("IMod", Uint8Array.from(bytes));
+  // Every other instrument lets go into a sampled or a layered one.
+  const rel = [], used = new Set();
+  for (const id of [...sampleInsts, 30, 31]) if (cchance(0.4)) used.add(id);
+  const targets = [...sampleInsts, 32, 33, ...(denseNumbers ? [40, 41, 42, 43] : [])].filter((id) => !used.has(id));
+  if (targets.length) for (const id of used) {
+    const to = cpick(targets);
+    rel.push(...le(id), ...le(to), ...le(cri(0, 3)), ...le(cpick([0, cri(0, 3000)])), ...le(crc(`i${id}\x1ei${to}`)), 0, 0);
+  }
+  if (rel.length) sec("IRel", Uint8Array.from(rel));
+}
+
+// ── sample loop lists (ILup, file format §9.23) ──
+// FUZZ_LOOPS=1 only. Up to eight loops an entry, forward and ping-pong, held,
+// after release and always, repeated or endless, crossfaded linearly and at
+// equal power (longer than the loop or than what lies before it among them), a
+// length past sixteen bits now and then; some guards wrong, some loops that do
+// not end after their start, an entry given twice, and at the end a reserved
+// bit, a later version or a cut-off entry, which end the read.
+if (denseLoops) {
+  const le = (v, n) => Array.from({ length: n }, (_, k) => Math.floor(v / 2 ** (8 * k)) & 0xff);
+  const guard = ([ptr, len, play, ls, lend, mode]) => {
+    let c = 0xffff;
+    for (const x of [...le(ptr, 4), ...le(len, 2), ...le(play, 2), ...le(ls, 2), ...le(lend, 2), mode & 7]) {
+      c ^= x << 8;
+      for (let k = 0; k < 8; k++) c = ((c & 0x8000) !== 0 ? (c << 1) ^ 0x1021 : c << 1) & 0xffff;
+    }
+    return c;
+  };
+  const entry = (id, patch, f, version = 0, bits = 0) => {
+    const length = cchance(0.1) ? cri(65536, 90000) : f[1];
+    const n = cpick([0, 1, 1, 2, 2, 2, 3, cri(1, 8)]);
+    const out = [...le(id, 2), ...le(patch, 2), ...le(guard(f) ^ (cchance(0.07) ? 1 << cri(0, 15) : 0), 2), version, n,
+      ...le(length, 4), ...le(cchance(0.2) ? cri(0, f[1] >> 1) : 0, 4)];
+    for (let k = 0; k < n; k++) {
+      const a = cri(0, f[1] - 2), b = cchance(0.02) ? a : cri(a + 1, cchance(0.5) ? Math.min(f[1], a + 300) : f[1]);
+      out.push(...le(a, 4), ...le(b, 4), cri(1, 2) | (cri(0, 2) << 2) | (cchance(0.5) ? 0x10 : 0) | bits,
+        cpick([0, 0, 1, 2, cri(0, 40)]), ...le(cpick([0, cri(1, 40), cri(1, 400), 0xffff]), 2));
+    }
+    return out;
+  };
+  const bytes = [];
+  const word = (b, o) => b[o] | (b[o + 1] << 8);
+  for (const id of sampleInsts) {
+    const b = rec(id), f = [word(b, 0) + word(b, 2) * 65536, word(b, 4), word(b, 8), word(b, 10), word(b, 12), b[14]];
+    if (cchance(0.8)) bytes.push(...entry(id, 0xffff, f));
+    if (cchance(0.05)) bytes.push(...entry(id, 0xffff, f));
+    const e = ixmp.find((x) => x.inst === id);
+    if (e) e.smp.forEach((g, k) => { if (cchance(0.7)) bytes.push(...entry(id, k, g)); });
+  }
+  const tail = crnd(), last = [16, 64, 0, 0, 64, 0];
+  if (tail < 0.1) bytes.push(...entry(1, 0, last, 1));
+  else if (tail < 0.2) bytes.push(...entry(1, 0, last, 0, 0x20));
+  else if (tail < 0.3) bytes.push(...entry(1, 0, last).slice(0, cri(1, 15)));
+  sec("ILup", Uint8Array.from(bytes));
+}
+
+// ── effectors (PEfc, file format §9.26) ──
+// FUZZ_FX=1 only. Ten letters, each with any of the blocks: chords for every
+// note, for a degree and for a key, even steps and polyrhythms with typed cells,
+// the dice, echoes, and controls on everything they can move, along every curve
+// and wearing off. Now and then a block of no known name or of a later version,
+// one that must be understood and one that need not; a block twice; a byte
+// changed; a letter twice, one that is none, a later version of an entry; and at
+// the end an entry cut short.
+if (denseFx) {
+  const le = (v, n) => Array.from({ length: n }, (_, k) => Math.floor(v / 2 ** (8 * k)) & 0xff);
+  const fix = (x) => le(Math.round(x * 65536), 4);
+  const block = (name, flags, body, version = 0, must = cri(0, 1)) =>
+    [...[...name].map((c) => c.charCodeAt(0)), ...le(4 + body.length, 4), version, must, ...le(flags, 2), ...body];
+  const bit = (p) => (cchance(p) ? 1 : 0);
+  const clock = (ms, ticks, rows) => {
+    const unit = cri(0, 2);
+    return { unit, num: unit === 2 ? cri(...ms) : unit === 1 ? cri(...ticks) : cri(...rows), den: unit === 2 ? 1 : cri(1, 4) };
+  };
+  const cell = (row, step) => {
+    let mask = 0;
+    for (let k = 0; k < 10; k++) mask |= bit(0.4) << k;
+    return [row, step, ...le(mask, 2), cpick([0, 1, 2, 3, 7, 0xfd, 0xfe, 0xfe, 0xff]), cri(-2, 2) & 0xff, cri(-9, 9) & 0xff, cri(0, 255), cri(0, 255),
+      cri(1, 100), cri(-60, 90) & 0xff, cri(0, 100), ...le(cri(-99, 99), 2), cri(0, 100), 0];
+  };
+  const SCALES = [[65536, 12], [65536, 31], [103872, 13], [65536, 0], [0, 5]];
+  const scale = () => {
+    const [period, n] = cpick(SCALES);
+    return block("scal", 0, [...le(period, 4), ...le(n, 2), 0, 0,
+      ...Array.from({ length: n }, (_, k) => le(Math.round((k * (period || 65536)) / n) + (k ? cri(-300, 300) : 0), 4)).flat()]);
+  };
+  // What a control moves, from and to where: the note, then the player's knobs.
+  const TARGETS = [[1, -2400, 2400], [2, 0, 200], [3, -128, 128], [4, -9000, 4000], [5, -200, 600], [8, -9, 14], [9, -2, 2], [10, 0, 6], [11, 0, 6],
+    [16, 0, 6], [17, 1, 4], [18, 20, 500], [19, 5, 100], [20, 20, 80], [21, -90, 90], [22, 0, 100], [23, 0, 100], [24, 0, 200], [25, 10, 100],
+    [28, 0, 100], [29, 0, 8], [30, 10, 95], [31, -700, 1200]];
+  const LENGTHS = [[16, 0, 6], [17, 1, 4], [17, 1, 4]];     // …which say how long a cycle left to them is
+  const SHAPES = [...LENGTHS, [10, 0, 6], [10, 0, 6]];
+  const args = () => {
+    const n = cri(0, 4), out = [cri(0, 4), n, 0, 0];
+    for (let i = 0; i < n; i++) {
+      const [t, lo, hi] = cchance(0.45) ? TARGETS[cri(0, 4)] : cpick(cchance(0.35) ? SHAPES : TARGETS), g = () => cpick([1, 0.5, 2, 3, 0]);
+      const [a, b] = cpick([[0, 1], [0, 1], [0.25, 0.6], [1, 0], [0.5, 0.5]]);
+      out.push(...le(t, 2), ...le(cchance(0.04) ? 1 : 0, 2), bit(0.4), cri(0, 3), cri(0, 3), 0, ...fix(g()),
+        ...fix(a), ...fix(b), ...fix(lo + (hi - lo) * crnd()), ...fix(lo + (hi - lo) * crnd()),
+        ...fix(g()), ...fix(cpick([0, cri(0, 9)])), ...fix(cpick([0, 0, cri(1, 60), crnd() * 9])));
+    }
+    return block("args", 0, out);
+  };
+  const chord = () => {
+    const scopes = [0, ...(cchance(0.5) ? [1, 1] : []), ...(cchance(0.5) ? [2] : [])], out = [cchance(0.5) ? cri(1, 4) : 0, scopes.length, 0, 0];
+    for (const scope of scopes) {
+      const n = cri(0, 6);
+      out.push(scope, n, ...le(cri(0, 12), 2), ...le(scope === 2 ? cpick(FX_KEYS) * 16 : 0, 4));
+      for (let k = 0; k < n; k++) {
+        const degrees = bit(0.4);
+        out.push(bit(0.85) | degrees << 1, cri(0, 3), cri(-1, 1) & 0xff, cri(40, 255), ...le(degrees ? cri(-12, 20) : cri(-40000, 90000), 4), 1, 0, 1, 0);
+      }
+    }
+    return block("chrd", bit(0.85) | bit(0.4) << 1, out);
+  };
+  const steps = () => {
+    const c = clock([20, 300], [1, 9], [1, 3]), run = cchance(0.3), n = run ? 10 : cri(0, 5);
+    // A run of them: holds after notes, each at any moment, so that some overtake.
+    const typed = Array.from({ length: n }, (_, k) => {
+      const x = cell(0, run ? k : cri(0, 9));
+      if (run) { x[2] |= 0x81; x[4] = k % 3 === 0 ? cri(0, 2) : cpick([0xfe, 0xfe, 0, 0xff]); x[10] = cri(-90, 95) & 0xff; }
+      return x;
+    });
+    return block("step", bit(0.85) | bit(0.85) << 1 | bit(0.25) << 2, [cchance(0.25) ? 3 : cri(0, 6), cri(1, 3), cchance(0.4) ? 0 : cri(1, 12), cri(5, 100),
+      ...le(cpick([32768, 39000, 43690, cri(0, 65535)]), 2), ...le(c.num, 2), ...le(c.den, 2), c.unit, cpick([0, 0, -45, 70]) & 0xff,
+      cri(0, 3), cri(0, 100), cri(0, 3), cri(0, 100), ...le(n, 2), 0, 0, ...typed.flat()]);
+  };
+  const poly = () => {
+    const c = clock([300, 2000], [8, 90], [2, 12]), n = cri(1, 4), layers = [], cells = [];
+    for (let i = 0; i < n; i++) {
+      const beats = cri(1, 9);
+      layers.push(bit(0.9), beats, cri(0, beats), cri(0, 9), cpick([0, 1, 2, 5, 0xff, 0xfc, 0xfc, 0xfb]), cri(-1, 1) & 0xff, cri(100, 255), cri(0, 255),
+        ...le(cpick([32768, 39000, 49152]), 2), cri(-40, 60) & 0xff, cpick([0, 0, 6, -11, 33]) & 0xff,
+        ...le(cchance(0.3) ? 1 << cri(0, beats - 1) : 0, 4), ...le(cri(0, 511), 4));
+      if (cchance(0.4)) cells.push(cell(i, cri(0, beats - 1)));
+    }
+    return block("poly", bit(0.6), [c.unit, n, ...le(c.num, 2), ...le(c.den, 2), ...le(cells.length, 2), ...layers, ...cells.flat()]);
+  };
+  const dice = () => block("dice", bit(0.8) | bit(0.4) << 1 | bit(0.7) << 2, [cchance(0.5) ? 100 : cri(30, 100), 0, 0, 0, ...le(cri(0, 0x7fffffff), 4),
+    ...[[0, 3], [0, 1], [0, 3], [0, 60], [0, 200], [0, 90], [0, 60], [0, 40]].map(([lo, hi]) => le(cchance(0.4) ? 0 : cri(lo, hi), 2)).flat()]);
+  const echo = () => {
+    const c = clock([60, 500], [1, 9], [1, 3]);
+    return block("echo", bit(0.8) | bit(0.5) << 1, [cri(0, 100), cri(0, 6), cri(20, 95), c.unit, ...le(c.num, 2), ...le(c.den, 2), ...le(cpick([0, 0, 700, -100]), 2), 0, 0]);
+  };
+  const effector = (letter, version = 1) => {
+    const blocks = [block("name", 0, [...`fx ${letter}`].map((c) => c.charCodeAt(0)))];
+    for (const [make, share] of [[scale, 0.8], [args, 0.8], [chord, 0.75], [steps, 0.75], [poly, 0.4], [dice, 0.5], [echo, 0.35]]) {
+      if (cchance(share) && !(letter >= 0x67 && (make === chord || make === steps))) blocks.push(make());
+    }
+    if (cchance(0.05)) blocks.push(cpick(blocks));
+    if (cchance(0.08)) blocks.splice(cri(0, blocks.length), 0, block(cpick(["wild", "echo"]), 0, [1, 2, 3], 1, bit(0.4)));
+    const out = [0, 0, 0, 0, version, letter, 0, 0, ...blocks.flat()];
+    out.splice(0, 4, ...le(out.length, 4));
+    if (cchance(0.05)) out[cri(6, out.length - 1)] ^= 1 << cri(0, 7);
+    return out;
+  };
+  const bytes = [];
+  for (let k = 0; k < 10; k++) {
+    if (cchance(0.12)) continue;
+    bytes.push(...effector(0x61 + k, cchance(0.03) ? 2 : 1));
+    if (cchance(0.05)) bytes.push(...effector(0x61 + k));
+    if (cchance(0.05)) bytes.push(...effector(0x41 + k));
+  }
+  if (cchance(0.2)) bytes.push(...effector(0x7a).slice(0, cri(1, 60)));
+  sec("PEfc", Uint8Array.from(bytes));
 }
 const projHeader = new Uint8Array(16);
 projHeader.set([0x1e, 0x54, 0x61, 0x75, 0x64, 0x50, 0x72, 0x4a]);

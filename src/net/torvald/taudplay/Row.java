@@ -25,36 +25,53 @@ final class Row {
         return -1;
     }
 
-    private static void scheduleDxnyAction(Voice v, int sArg, int delayTick) {
+    private static void scheduleDxnyAction(Engine e, Voice v, int sArg) {
         if (sArg < 0) return;
         int y = sArg & 0xf;
         if (y == 0) return;
-        v.noteActionTick = delayTick + y;
+        v.noteActionTick = e.tickInRow + y;
         v.delayedAction = (sArg >> 4) & 0xf;
     }
 
-    /** "Instrument byte without retrigger" (no-note-inst and porta+inst rows). */
     /** The patch an instrument byte re-binds a SOUNDING note to (no trigger:
-     *  the byte alone, or a glide naming its instrument). It takes no turn. In
-     *  round robin and random (§9.11) a note re-bound to the instrument it is
-     *  playing keeps the alternative it sounds, when that one still contains
-     *  it, rather than the next turn's; first match is the first patch, as
-     *  always. */
+     *  the byte alone, or a glide naming its instrument). It is the struck
+     *  note's, not that of the pitch a slide has brought the lane to: a note
+     *  bent into the next zone keeps its sample, as in FastTracker 2 and
+     *  Impulse Tracker, which go by the key (IT_MUSIC.ASM PreInitCommand reads
+     *  the channel's Nte). It takes no turn. In round robin and random (§9.11)
+     *  a note re-bound to the instrument it is playing keeps the alternative it
+     *  sounds, when that one still contains it, rather than the next turn's;
+     *  first match is the first patch, as always. */
     private static Patch rebindPatch(Engine e, Voice v, int instId, int vol) {
         Inst inst = e.instruments[instId];
         Patch cur;
         if (inst.patchMode != Inst.PATCH_MODE_FIRST && v.active && v.instrumentId == instId &&
                 (cur = Inst.patchAt(inst, v.activePatchIndex)) != null && !cur.fallback &&
-                PitchExt.pitchInRange(v.noteVal, cur.pitchStart, cur.dLo, cur.pitchEnd, cur.dHi) &&
+                PitchExt.pitchInRange(v.struckNote, cur.pitchStart, cur.dLo, cur.pitchEnd, cur.dHi) &&
                 vol >= cur.volumeStart && vol <= cur.volumeEnd) {
             return cur;
         }
-        return Inst.resolvePatch(inst, v.noteVal, vol);
+        return Inst.resolvePatch(inst, v.struckNote, vol);
     }
 
+    /** An instrument number holds the note that sounds: at `volume`, its key-off
+     *  and its fade undone. */
+    private static void holdNoteAt(Voice v, int volume) {
+        v.noteVolume = volume;
+        v.rowVolume = volume;
+        v.keyOff = false;
+        v.noteFading = false;
+        v.fadeoutVolume = 1.0;
+        v.fadeoutMix = 1.0;
+        v.fadeoutMixStep = 0.0;
+    }
+
+    /** "Instrument byte without retrigger" (no-note-inst and porta+inst rows). */
     private static void applyInstrumentChange(Engine e, Voice v, Inst newInst, Patch newPatch,
                                               boolean reAttack, boolean mayCarry) {
         Trigger.applyActiveSample(v, newInst, newPatch);
+        Loops.start(v);
+        v.invertWritePos = 0;       /* ProTracker's sample number, with a note or without (§8.4) */
         /* A formant instrument sung from a chip instrument takes the chip's
          * C2SPD where its sample's rate would be, as on a trigger. */
         Inst formantChip = newInst.formant != null ? Formant.chipSource(e, newInst) : null;
@@ -112,14 +129,7 @@ final class Row {
         } else {
             v.formant = null;
         }
-        int seedVol = Trigger.rowVolumeFromDefault(newInst, newPatch, e.volMax);
-        v.noteVolume = seedVol;
-        v.rowVolume = seedVol;
-        v.keyOff = false;
-        v.noteFading = false;
-        v.fadeoutVolume = 1.0;
-        v.fadeoutMix = 1.0;
-        v.fadeoutMixStep = 0.0;
+        holdNoteAt(v, Trigger.rowVolumeFromDefault(newInst, newPatch, e.volMax));
         if (!reAttack) return;
         if (!(mayCarry && Envelope.envCarry(v.activeVolEnvLoop))) {
             v.envIndex = 0;
@@ -134,7 +144,7 @@ final class Row {
         }
         Envelope.PfBox box = e.pfBox;
         if (!v.hasPitchEnv) {
-            v.envPitchValue = 0.5; v.envPitchIndex = 0; v.envPitchTimeSec = 0.0;
+            v.envPitchValue = PITCH_ENV_REST; v.envPitchIndex = 0; v.envPitchTimeSec = 0.0;
         } else if (!(mayCarry && Envelope.envCarry(v.activePitchEnvLoop))) {
             v.envPitchValue = Envelope.seedPfRole(v.activePitchEnv, v.activePitchEnvLoop, v.activePitchEnvSustain, box);
             v.envPitchIndex = box.idx;
@@ -155,11 +165,289 @@ final class Row {
         return imin(a, b);
     }
 
-    private static void deferNote(Voice v, int tick, int note) {
-        v.noteDelayTick = tick;
-        v.delayedNote = note;
-        v.delayedInst = 0;
-        v.delayedVol = -1;
+    /** Whether either slot holds the plumbing command Z `arg`. */
+    private static boolean rowSays(Engine e, Cell row, int arg) {
+        return (row.effect == OP_Z && row.effectArg == arg) ||
+               (e.tsWideCells && row.effect2 == OP_Z && row.effectArg2 == arg);
+    }
+
+    private static final int PLUMB_TAKE_SAMPLE = 0xd100;    /* the row's instrument, without a strike */
+    private static final int PLUMB_AT_ONCE = 0xd110;        /* …instrument numbers act on their row again */
+    private static final int PLUMB_AT_LOOP = 0xd111;        /* …and from here on at the end of the loop */
+    private static final int PLUMB_KEEP_ENVELOPES = 0xdfff; /* the row's note keeps the envelopes, key-off and fade of the one that sounds */
+
+    /** `v`'s sample has changed under it (from one of `wasRate`, `wasDetune`)
+     *  and its rate has not: the lane's pitch moves to the note at which the
+     *  new sample runs as fast. Returns how far. */
+    private static double keepRate(Voice v, int wasRate, double wasDetune) {
+        if (wasRate <= 0 || v.activeSamplingRate <= 0) return 0.0;
+        double shift = 4096.0 * js_log2((double) wasRate / v.activeSamplingRate) + wasDetune - v.activeSampleDetune;
+        v.noteVal = dclamp(v.noteVal + shift, 0x20, 0xffff);
+        v.basePitch = v.noteVal;
+        v.amigaPeriod = -1.0;
+        v.linearFreq = -1.0;
+        return shift;
+    }
+
+    /** Z $D100: `v`, sounding on, plays the sample its instrument has for the
+     *  note — its patch, from its start — at the rate the last one ran at. What
+     *  changes is where the lane's pitch stands: the note at which the new
+     *  sample runs as fast. (Impulse Tracker's glide onto another sample:
+     *  InitCommandG16 loads it and leaves the frequency, IT_M_EFF.INC.)
+     *  `wasRate`, `wasDetune`: the sample it leaves. */
+    private static void takeSample(Engine e, Voice v, int wasRate, double wasDetune) {
+        if (v.opl != null || v.psg != null || v.formant != null) return;    /* no sample to start */
+        keepRate(v, wasRate, wasDetune);
+        Tick.restartVoice(e, v);
+    }
+
+    /** Whether the sample of `inst`, or of its `patch`, goes round for this voice. */
+    private static boolean goesRound(Voice v, Inst inst, Patch patch) {
+        int mode = patch != null ? patch.loopMode : inst.loopMode;
+        return ((mode & 3) == 1 || (mode & 3) == 2) && !((mode & 0x04) != 0 && v.keyOff);
+    }
+
+    /** Z $D111: the instrument that waits comes in on `v`. `over` ≥ 0 is the
+     *  end of the pass it waited for, that many frames gone by: its sample
+     *  plays on from its LOOP, as the Amiga reads the pointers ProTracker has
+     *  left it, or if it has none nothing does, and the instrument goes on
+     *  waiting (false: the voice runs out). `over` < 0 is a restart, which has
+     *  it whole and sets the playhead itself. The rate stands, so the lane's
+     *  pitch moves with the sample's own, and with it the note a glide is on
+     *  its way to. */
+    static boolean takeWaiting(Engine e, Voice v, double over) {
+        Inst inst = e.instruments[v.takeInst];
+        Patch patch = Inst.resolvePatch(inst, v.takeNote >= 0.0 ? v.takeNote : v.struckNote,
+                                        Trigger.narrowVolAxis(e, v.noteVolume));
+        int wasRate = v.activeSamplingRate;
+        double wasDetune = v.activeSampleDetune;
+        if (over >= 0.0 && !goesRound(v, inst, patch)) return false;
+        if (v.takeNote >= 0.0) v.struckNote = v.takeNote;   /* the key of the sample there is now */
+        v.instrumentId = v.takeInst;
+        v.takeInst = 0;
+        v.layerInst = 0;        /* no longer a layer's note (§12.4 Routing) */
+        Trigger.applyActiveSample(v, inst, patch);
+        Loops.start(v);
+        v.funkPos = -1;
+        v.funkWindow = -1;
+        v.modFunkWindow = -1;
+        double shift = keepRate(v, wasRate, wasDetune);
+        if (v.tonePortaTarget >= 0) v.tonePortaTarget = dclamp(v.tonePortaTarget + shift, 0x20, 0xffff);
+        if (over >= 0.0) {
+            v.samplePos = v.activeSampleLoopStart +
+                fmod(over, dmax(v.activeSampleLoopEnd - v.activeSampleLoopStart, 1.0));
+            v.forward = true;
+        }
+        return true;
+    }
+
+    /** An instrument number on a lane under Z $D111: its volume counts now, the
+     *  instrument from the end of the loop on. A voice out of sample, or on an
+     *  instrument without one, has no loop to wait for. `note`: the row's, or −1. */
+    private static void waitForLoop(Engine e, Voice v, int instId, double note) {
+        Inst inst = e.instruments[instId];
+        Patch patch = Inst.resolvePatch(inst, note >= 0.0 ? note : v.struckNote, Trigger.narrowVolAxis(e, v.noteVolume));
+        v.takeInst = instId;
+        v.takeNote = note;
+        v.invertWritePos = 0;
+        holdNoteAt(v, Trigger.rowVolumeFromDefault(inst, patch, e.volMax));
+        if ((v.ranOut || v.activeSampleLength <= 0 || v.activeSamplingRate <= 0) && takeWaiting(e, v, 0.0)) {
+            Tick.wakeVoice(e, v);
+        }
+    }
+
+    /** Whether the row's instrument number waits so: a sampled note's, for
+     *  another sample's instrument. */
+    private static boolean numberWaits(Engine e, Voice v, int instId) {
+        Inst inst = e.instruments[instId];
+        return v.takesAtLoop && instId != 0 && (v.active || v.ranOut) && !v.metaForeground && v.fmRig == null &&
+            v.opl == null && v.psg == null && v.formant == null &&
+            !inst.isMeta() && !inst.isChip() && inst.formant == null;
+    }
+
+    /** An instrument number beside a key-off, a cut, a fade or another sentinel
+     *  is the next note's; of the one let go it sets the volume, as FastTracker 2
+     *  (getNewNote) and Impulse Tracker (InitNoCommand7) do, and undoes nothing. */
+    private static void numberBesideSentinel(Engine e, Voice v, Inst inst) {
+        if (inst.isMeta()) return;      /* it has no one volume */
+        v.noteVolume = Trigger.rowVolumeFromDefault(inst,
+            Inst.resolvePatch(inst, v.struckNote, Trigger.narrowVolAxis(e, v.noteVolume)), e.volMax);
+        v.rowVolume = v.noteVolume;
+        if (inst.lyric != null) v.lyricPos = 0;     /* every number starts the lyrics over */
+    }
+
+    /** What lane vi's cell does as it begins: the row's first tick, or the tick
+     *  its S $Dx names. `again` is a pattern delay's repetition of a cell
+     *  without one. */
+    private static void beginCell(Engine e, int vi, Cell row, boolean again) {
+        Voice voice = e.voices[vi];
+        int sArg = sDelayArg(e, row), ext1 = 0, ext2 = 0;
+        boolean hasExt1 = false, hasExt2 = false;
+
+        voice.cellTick = e.tickInRow;
+        voice.strikeKeeps = rowSays(e, row, PLUMB_KEEP_ENVELOPES);
+        boolean take = rowSays(e, row, PLUMB_TAKE_SAMPLE) && voice.active && !voice.metaForeground && voice.fmRig == null;
+        if (rowSays(e, row, PLUMB_AT_LOOP)) voice.takesAtLoop = true;
+        else if (rowSays(e, row, PLUMB_AT_ONCE)) voice.takesAtLoop = false;
+        boolean waits = !take && numberWaits(e, voice, row.instrment);
+
+        /* ── Controllers (! @ # $ % ^): before the note, which is struck, or
+         * let go, under them ── */
+        Control.row(e, vi, row);
+        if (e.fx != null) e.fx.cell(e, vi, row, again);
+
+        /* ── Note ── */
+        boolean toneG = row.effect == OP_G || row.effect == OP_L;
+        double note = row.noteValue();
+        /* The number is the lane's from here on, a metainstrument's too, which
+         * changes nothing of a note it does not strike. */
+        if (!again && row.instrment != 0) voice.laneInst = row.instrment;
+
+        /* A pattern delay's repetition re-runs the row's tick-0 events but
+         * strikes nothing (spec §2.1 step 1): no note, sentinel, interrupt or
+         * instrument byte acts again. A row under a note delay is the exception
+         * — S $Dx plays its cell on every repetition — and so is the row's
+         * S $D0ny action, a tick event. */
+        if (again) {
+            scheduleDxnyAction(e, voice, sArg);
+        } else if (note == 0x0000) {
+            boolean pitchFx = row.effect == OP_E || row.effect == OP_F || row.effect == OP_G;
+            if (waits) {
+                waitForLoop(e, voice, row.instrment, -1.0);
+            } else if (row.instrment != 0 && pitchFx && voice.noteVal >= 0x20 && !take) {
+                int trigVol = row.volumeEff == 0 ? row.volume : -1;
+                Trigger.applyDuplicateCheck(e, vi, row.instrment, voice.noteVal);
+                Trigger.maybeSpawnBackgroundForNna(e, voice, vi, row.instrment);
+                Trigger.triggerMetaOrNote(e, voice, vi, voice.noteVal, row.instrment, trigVol, false);
+            } else if (row.instrment != 0 && !e.instruments[row.instrment].isMeta()) {
+                int wasRate = voice.activeSamplingRate;
+                double wasDetune = voice.activeSampleDetune;
+                Patch newPatch = rebindPatch(e, voice, row.instrment, Trigger.narrowVolAxis(e, voice.noteVolume));
+                voice.instrumentId = row.instrment;
+                voice.takeInst = 0;
+                voice.layerInst = 0;    /* no longer a layer's note (§12.4 Routing) */
+                applyInstrumentChange(e, voice, e.instruments[voice.instrumentId], newPatch, false, false);
+                if (take) takeSample(e, voice, wasRate, wasDetune);
+            }
+            scheduleDxnyAction(e, voice, sArg);
+        } else if (note == 0x0001) {
+            /* (`^` names a tick of the row; a cell S $Dx held back has had its wait.) */
+            if (voice.keyOffDelay > 0 && voice.cellTick == 0) voice.keyOffTick = voice.keyOffDelay;
+            else Envelope.keyOff(e, voice, false);
+            scheduleDxnyAction(e, voice, sArg);
+        } else if (note == 0x0002) {
+            Release.fire(e, voice);
+            Sampler.startCutRamp(e, voice);
+            Trigger.cutLayerChildren(e, vi);
+            scheduleDxnyAction(e, voice, sArg);
+        } else if (note == 0x0004) {
+            Sampler.startFastFade(e, voice);
+            scheduleDxnyAction(e, voice, sArg);
+        } else if (note == 0x0003) {
+            Release.fire(e, voice);
+            voice.noteFading = true;
+            scheduleDxnyAction(e, voice, sArg);
+        } else if (note >= 0x0005 && note <= 0x000f) {
+            /* reserved sentinel range */
+        } else if (note >= 0x0010 && note <= 0x001f) {
+            int k = (int) note - 0x0010;
+            e.pendingInterrupts |= 1 << k;
+            e.interruptArgs[k] = interruptArgOf(e, row) & 0xffff;
+        } else {
+            if (toneG && (voice.active || (waits && voice.ranOut))) {
+                voice.tonePortaTarget = voice.metaForeground && voice.layerFixedNote >= 0
+                    ? -1
+                    : dclamp(note + voice.metaForegroundDetune, 0x20, 0xffff);
+                Release.followGlide(e, vi, note);
+                if (waits) {
+                    waitForLoop(e, voice, row.instrment, note);
+                } else if (row.instrment != 0 && !e.instruments[row.instrment].isMeta()) {
+                    boolean mayCarry = !voice.keyOff && !voice.noteFading && row.instrment == voice.instrumentId;
+                    int wasRate = voice.activeSamplingRate;
+                    double wasDetune = voice.activeSampleDetune;
+                    Inst newInst = e.instruments[row.instrment];
+                    int vol = Trigger.narrowVolAxis(e, voice.noteVolume);
+                    Patch newPatch = take ? Inst.resolvePatch(newInst, note, vol)
+                                          : rebindPatch(e, voice, row.instrment, vol);
+                    voice.instrumentId = row.instrment;
+                    voice.takeInst = 0;
+                    voice.layerInst = 0;    /* no longer a layer's note (§12.4 Routing) */
+                    applyInstrumentChange(e, voice, newInst, newPatch, true, mayCarry);
+                    if (take) {
+                        voice.struckNote = note;    /* the key of the sample it takes */
+                        takeSample(e, voice, wasRate, wasDetune);
+                    }
+                }
+                /* A glide triggers nothing, but its row's S $Dxny action is
+                 * still the row's: $n, $y ticks after tick $x. */
+                scheduleDxnyAction(e, voice, sArg);
+            } else if (toneG && row.instrment == 0 && Release.following(e, vi)) {
+                /* The lane's note was let go, and sounds on through its release
+                 * (§5.10): a portamento of that note, which bends the release
+                 * and strikes nothing. */
+                Release.followGlide(e, vi, note);
+                scheduleDxnyAction(e, voice, sArg);
+            } else {
+                int trigVol = row.volumeEff == 0 ? row.volume : -1;
+                Trigger.applyDuplicateCheck(e, vi, row.instrment, note);
+                Trigger.maybeSpawnBackgroundForNna(e, voice, vi, row.instrment);
+                /* toneG here = a G/L on a silent lane: it triggers, but as a
+                 * glide (a lyric instrument's syllable, Trigger.lyricTrigger). */
+                if (e.fx == null || toneG || !e.fx.strike(e, vi, note, row.instrment, trigVol)) {
+                    Trigger.triggerMetaOrNote(e, voice, vi, note, row.instrment, trigVol, toneG);
+                }
+                scheduleDxnyAction(e, voice, sArg);
+            }
+        }
+
+        if (e.fx != null) e.fx.commands(e, vi);
+        if (!again && row.instrment != 0 && note != 0x0000 && note < 0x0020) {
+            numberBesideSentinel(e, voice, e.instruments[row.instrment]);
+        }
+
+        /* Q counts from a note on its row (Tick.retriggerTick). */
+        voice.retrigLoad = note >= 0x0020 && !again;
+
+        /* ── Volume / pan columns ── a pattern delay's repetition keeps their
+         * running slides and takes no SET and no fine slide again (Impulse
+         * Tracker: IT_MUSIC.ASM UpdateEffectData re-runs the effect alone). */
+        if (!again || row.volumeEff == 1 || row.volumeEff == 2) {
+            Trigger.applyVolColumn(e, voice, row.volume, row.volumeEff);
+        }
+        if (!again || row.panEff == 1 || row.panEff == 2) {
+            if (e.tsWideCells) Trigger.applyPanColumnWide(e, voice, row);
+            else Trigger.applyPanColumn(e, voice, row.pan, row.panEff);
+        }
+
+        /* ── Effect columns (a `:` hands its argument to the other slot) ── */
+        if (e.tsWideCells) {
+            if (row.effect == OP_COLON && row.effect2 != OP_COLON) { ext2 = row.effectArg; hasExt2 = true; }
+            else if (row.effect2 == OP_COLON && row.effect != OP_COLON) { ext1 = row.effectArg2; hasExt1 = true; }
+        }
+        Effects.applyEffectRow(e, voice, vi, row.effect, row.effectArg, ext1, hasExt1);
+        Release.followEffect(e, voice, vi, row.effect);
+        if (e.tsWideCells && row.effect2 != 0) {
+            Effects.applyEffectRow(e, voice, vi, row.effect2, row.effectArg2, ext2, hasExt2);
+            Release.followEffect(e, voice, vi, row.effect2);
+        }
+    }
+
+    /** Whether a cell under S $Dx has anything to hold back beside its action. */
+    private static boolean cellWaits(Engine e, Cell row) {
+        boolean own1 = row.effect == OP_S && ((row.effectArg >> 12) & 0xf) == 0xd;
+        int other = own1 ? (e.tsWideCells ? row.effect2 : OP_NONE) : row.effect;
+        return row.noteValue() != 0.0 || row.instrment != 0 || other != OP_NONE ||
+               row.volumeEff == 0 || row.volume != 0 ||
+               row.panEff == 0 || (e.tsWideCells ? row.azimuth : row.pan) != 0;
+    }
+
+    /** The cell lane vi's S $Dx held back, on its tick: THE ROW IS DELAYED,
+     *  note, instrument, columns and the other effect alike (Impulse Tracker's
+     *  SDx, which reads nothing of a cell until then: IT_M_EFF.INC
+     *  InitCommandSDx). */
+    static void beginDelayedCell(Engine e, int vi) {
+        e.voices[vi].noteDelayTick = -1;
+        beginCell(e, vi, e.voices[vi].delayedCell, false);
     }
 
     static void applyTrackerRow(Engine e) {
@@ -170,8 +458,6 @@ final class Row {
 
         for (int vi = 0; vi < channels; vi++) {
             int patNum = cue.raw[vi] & 0x7fff;
-            int ext1 = 0, ext2 = 0;
-            boolean hasExt1 = false, hasExt2 = false;
             Cell row;
 
             if (patNum == PATTERN_EMPTY) continue;
@@ -239,12 +525,21 @@ final class Row {
             voice.delayedAction = -1;
             voice.slideMode = 0;
             voice.slideArg = 0;
+            voice.volSlide = 0;
+            voice.invertOnRow = voice.funkOnRow = false;
             voice.arpActive = false;
             voice.tremorOn = 0;
             voice.vibratoActive = false;
             voice.tremoloActive = false;
             voice.panbrelloActive = false;
             voice.retrigActive = false;
+            voice.cellTick = 0;
+            voice.keyOffTick = -1;
+            voice.keyOffDelay = -1;
+            voice.rowRelVel = -1;
+            voice.retrigLoad = false;
+            voice.strikeKeeps = false;
+            Release.followRowStart(e, vi);
             voice.tempoSlideDir = 0;
             voice.wSlideDir = 0;
             voice.volColSlideUp = 0; voice.volColSlideDown = 0;
@@ -256,111 +551,18 @@ final class Row {
             voice.rowEffectArg = row.effectArg;
             voice.rowVolume = voice.noteVolume;
 
-            /* ── Note ── */
-            boolean toneG = row.effect == OP_G || row.effect == OP_L;
-            double note = row.noteValue();
             int sArg = sDelayArg(e, row);
-            int sDelayTick = sArg < 0 ? 0 : (sArg >> 8) & 0xf;
-
-            if (note == 0x0000) {
-                boolean pitchFx = row.effect == OP_E || row.effect == OP_F || row.effect == OP_G;
-                if (row.instrment != 0 && pitchFx && voice.noteVal >= 0x20) {
-                    int trigVol = row.volumeEff == 0 ? row.volume : -1;
-                    Trigger.applyDuplicateCheck(e, vi, row.instrment, voice.noteVal);
-                    Trigger.maybeSpawnBackgroundForNna(e, voice, vi, row.instrment);
-                    Trigger.triggerMetaOrNote(e, voice, vi, voice.noteVal, row.instrment, trigVol, false);
-                } else if (row.instrment != 0 && !e.instruments[row.instrment].isMeta()) {
-                    Patch newPatch = rebindPatch(e, voice, row.instrment, Trigger.narrowVolAxis(e, voice.noteVolume));
-                    voice.instrumentId = row.instrment;
-                    Inst newInst = e.instruments[voice.instrumentId];
-                    applyInstrumentChange(e, voice, newInst, newPatch, false, false);
-                }
-                scheduleDxnyAction(voice, sArg, sDelayTick);
-            } else if (note == 0x0001) {
-                if (sDelayTick > 0) deferNote(voice, sDelayTick, 0x0001);
-                else Envelope.keyOff(e, voice, false);
-                scheduleDxnyAction(voice, sArg, sDelayTick);
-            } else if (note == 0x0002) {
-                if (sDelayTick > 0) deferNote(voice, sDelayTick, 0x0002);
-                else {
-                    Sampler.startCutRamp(e, voice);
-                    Trigger.cutLayerChildren(e, vi);
-                }
-                scheduleDxnyAction(voice, sArg, sDelayTick);
-            } else if (note == 0x0004) {
-                if (sDelayTick > 0) deferNote(voice, sDelayTick, 0x0004);
-                else Sampler.startFastFade(e, voice);
-                scheduleDxnyAction(voice, sArg, sDelayTick);
-            } else if (note == 0x0003) {
-                if (sDelayTick > 0) deferNote(voice, sDelayTick, 0x0003);
-                else voice.noteFading = true;
-                scheduleDxnyAction(voice, sArg, sDelayTick);
-            } else if (note >= 0x0005 && note <= 0x000f) {
-                /* reserved sentinel range */
-            } else if (note >= 0x0010 && note <= 0x001f) {
-                if (sDelayTick > 0) {
-                    deferNote(voice, sDelayTick, (int) note);
-                    voice.delayedInterruptArg = interruptArgOf(e, row);
-                } else {
-                    int k = (int) note - 0x0010;
-                    e.pendingInterrupts |= 1 << k;
-                    e.interruptArgs[k] = interruptArgOf(e, row) & 0xffff;
-                }
-            } else {
-                if (toneG && voice.active) {
-                    voice.tonePortaTarget = voice.metaForeground && voice.layerFixedNote >= 0
-                        ? -1
-                        : dclamp(note + voice.metaForegroundDetune, 0x20, 0xffff);
-                    if (row.instrment != 0 && !e.instruments[row.instrment].isMeta()) {
-                        boolean mayCarry = !voice.keyOff && !voice.noteFading && row.instrment == voice.instrumentId;
-                        Patch newPatch = rebindPatch(e, voice, row.instrment, Trigger.narrowVolAxis(e, voice.noteVolume));
-                        voice.instrumentId = row.instrment;
-                        Inst newInst = e.instruments[voice.instrumentId];
-                        applyInstrumentChange(e, voice, newInst, newPatch, true, mayCarry);
-                    }
-                    /* A glide triggers nothing, but its row's S $Dxny action
-                     * is still the row's: $n, $y ticks after tick $x. */
-                    scheduleDxnyAction(voice, sArg, sDelayTick);
-                } else if (sDelayTick > 0) {
-                    /* Only a delay defers: S $D0ny triggers now, as a
-                     * sentinel's does, and its action is scheduled below —
-                     * deferred to tick 0 it was never triggered, the tick
-                     * events running from tick 1. */
-                    voice.noteDelayTick = sDelayTick;
-                    voice.delayedNote = note;
-                    voice.delayedInst = row.instrment;
-                    voice.delayedVol = row.volumeEff == 0 ? row.volume : -1;
-                    voice.delayedGlide = toneG; /* a G/L on a silent lane: a glide's trigger (lyrics) */
-                    scheduleDxnyAction(voice, sArg, sDelayTick);
-                } else {
-                    int trigVol = row.volumeEff == 0 ? row.volume : -1;
-                    Trigger.applyDuplicateCheck(e, vi, row.instrment, note);
-                    Trigger.maybeSpawnBackgroundForNna(e, voice, vi, row.instrment);
-                    /* toneG here = a G/L on a silent lane: it triggers, but as
-                     * a glide (a lyric instrument's syllable, Trigger.lyricTrigger). */
-                    Trigger.triggerMetaOrNote(e, voice, vi, note, row.instrment, trigVol, toneG);
-                    scheduleDxnyAction(voice, sArg, sDelayTick);
-                }
+            int delay = sArg < 0 ? 0 : (sArg >> 8) & 0xf;
+            if (delay == 0) {
+                beginCell(e, vi, row, e.patternDelayActive);
+            } else if (cellWaits(e, row)) {
+                voice.noteDelayTick = delay;
+                if (voice.delayedCell == null) voice.delayedCell = new Cell();
+                voice.delayedCell.copyFrom(row);
+            } else if ((sArg & 0xf) != 0) {     /* its action alone, for the note that sounds */
+                voice.noteActionTick = delay + (sArg & 0xf);
+                voice.delayedAction = (sArg >> 4) & 0xf;
             }
-
-            /* ── Volume / pan columns ── */
-            Trigger.applyVolColumn(e, voice, row.volume, row.volumeEff);
-            if (e.tsWideCells) Trigger.applyPanColumnWide(e, voice, row);
-            else Trigger.applyPanColumn(e, voice, row.pan, row.panEff);
-
-            /* ── Effect columns (a `:` hands its argument to the other slot) ── */
-            if (e.tsWideCells) {
-                if (row.effect == OP_COLON && row.effect2 != OP_COLON) { ext2 = row.effectArg; hasExt2 = true; }
-                else if (row.effect2 == OP_COLON && row.effect != OP_COLON) { ext1 = row.effectArg2; hasExt1 = true; }
-            }
-            Effects.applyEffectRow(e, voice, vi, row.effect, row.effectArg, ext1, hasExt1);
-            if (e.tsWideCells && row.effect2 != 0) {
-                Effects.applyEffectRow(e, voice, vi, row.effect2, row.effectArg2, ext2, hasExt2);
-            }
-
-            /* The row's pan reaches the lane's layer children now, not at the
-             * end of the tick they would otherwise sound at the wrong place. */
-            Tick.syncLaneChildrenPosition(e, vi);
         }
     }
 

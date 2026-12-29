@@ -71,6 +71,7 @@ final class Filter {
         int res = v.currentResonance;
         double rate = filterRate(e, v);
         double nyquist = rate * 0.5 - 1.0;
+        if (v.ctlOn) { cut = Control.cutoff(v, cut); res = Control.resonance(v, res); }
         if (cut == v.filterCutoffCached && res == v.filterResonanceCached) return;
         v.filterCutoffCached = cut;
         v.filterResonanceCached = res;
@@ -122,6 +123,11 @@ final class Filter {
         if (iclamp(cut, 0, 255) >= 255) { v.filterActive = false; return; }
         double itCutoff = iclamp(cut, 0, 254) * 0.5;
         double itResonance = res >= 255 ? 0.0 : iclamp(res, 0, 254) * 0.5;
+        /* At the very top without resonance Impulse Tracker's mixer sets no
+         * filter (MMXMSAM.INC MixChannelFilters: cutoff × envelope = 127 × 255
+         * and Q = 0 jumps past it): a struck note, whose coefficients start at
+         * nothing, plays open, and one that sounds keeps the filter it had. */
+        if (itCutoff >= 127.0 && itResonance == 0.0) return;
         double frequency = dmin(110.0 * JsMath.pow(2.0, itCutoff / 24.0 + 0.25), nyquist);
         double dmpfac = JsMath.pow(10.0, (-itResonance * (24.0 / 128.0)) / 20.0);
 

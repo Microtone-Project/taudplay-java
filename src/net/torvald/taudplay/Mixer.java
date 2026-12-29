@@ -147,19 +147,56 @@ final class Mixer {
         return 0.5 - 0.5 * js_cos((PI * elapsed) / e.attackRampSamples);
     }
 
+    /** The bus a voice mixes into (item 217), or null for the plain path (engine
+     *  spec §12.4 Routing): the chain of the instrument the NOTE named; a
+     *  layer's voice first through its layer's chain — the layer bus that feeds
+     *  the named instrument's, or, where the named instrument has none, the
+     *  layer's own bus. A layer without a chain goes straight into the named
+     *  instrument's. */
+    private static Imix.Bus voiceRoute(Engine e, Voice v) {
+        if (e.imixCount == 0) return null;
+        Imix.Bus named = e.imixRoutes[(v.displayInst != 0 ? v.displayInst : v.instrumentId) & 0x3ff];
+        if (v.layerInst != 0) {
+            int layer = v.layerInst & 0x3ff;
+            if (named == null) return e.imixRoutes[layer];
+            Imix.Bus[] own = e.imixLayerRoutes[layer];
+            if (own != null) for (Imix.Bus b : own) if (b.outlet == named) return b;
+        }
+        return named;
+    }
+
+    /** The voices struck as layers since the buses last ran: each restarts the
+     *  LFOs of the bus it now mixes into (a note on a named instrument does
+     *  that through imixTrig). */
+    private static void markStruckRoutes(Engine e) {
+        for (int i = 0; i < MAX_VOICES; i++) markStruckRoute(e, e.voices[i]);
+        for (int i = 0; i < e.bgCount; i++) markStruckRoute(e, e.bg[i]);
+        e.imixStruckPending = 0;
+    }
+
+    private static void markStruckRoute(Engine e, Voice v) {
+        if (!v.imixStruck) return;
+        v.imixStruck = false;
+        Imix.Bus r = voiceRoute(e, v);
+        if (r != null) r.struck = true;
+    }
+
     /* Every instrument bus runs its chain over [n0, n1) and joins the mix —
      * the stereo accumulators, or the object bus channel for channel — scaled
-     * by the song's global gain, in ascending slot order (runImixBuses). A bus
-     * whose chain is idle and was not fed is skipped outright. Each bus is
-     * then left clear for the next span. */
+     * by the song's global gain, in the list's order: the layer buses, each of
+     * which has run before the bus it feeds, then the instruments' own in
+     * ascending slot order. A bus whose chain is idle and was not fed is
+     * skipped outright. Each bus is then left clear for the next span. */
     private static void runImixBuses(Engine e, int n0, int n1) {
         SpatialBus spatial = e.spatial;
         double[] gainSpan = e.gainSpan;
+        if (e.imixStruckPending > 0) markStruckRoutes(e);
         for (int b = 0; b < e.imixCount; b++) {
             Imix.Bus bus = e.imixList[b];
             Imix.Chain chain = bus.chain;
             double[] d = bus.sb.data;
-            boolean hit = false;
+            boolean hit = bus.struck;
+            bus.struck = false;
             /* A note on ANY instrument of a shared bus retriggers its LFOs. */
             for (int k = 0; k < bus.nSlots; k++) {
                 if (e.imixTrig[bus.slots[k]]) { e.imixTrig[bus.slots[k]] = false; hit = true; }
@@ -169,7 +206,16 @@ final class Mixer {
                 chain.process(d, TRACKER_CHUNK, n0, n1, e.bpm, false);
             } else {
                 chain.process(d, TRACKER_CHUNK, n0, n1, e.bpm, bus.fed);
-                if (spatial == null) {
+                if (bus.outlet != null) {
+                    /* A layer bus: into the named instrument's, channel for
+                     * channel (the same layout), ahead of every song-level gain. */
+                    double[] o = bus.outlet.sb.data;
+                    for (int c = 0; c < bus.nch; c++) {
+                        int off = c * TRACKER_CHUNK;
+                        for (int n = n0; n < n1; n++) o[off + n] += d[off + n];
+                    }
+                    bus.outlet.fed = true;
+                } else if (spatial == null) {
                     for (int n = n0; n < n1; n++) {
                         e.accL[n] += d[n] * gainSpan[n];
                         e.accR[n] += d[TRACKER_CHUNK + n] * gainSpan[n];
@@ -184,6 +230,31 @@ final class Mixer {
             for (int c = 0; c < bus.nch; c++) java.util.Arrays.fill(d, c * TRACKER_CHUNK + n0, c * TRACKER_CHUNK + n1, 0);
             bus.fed = false;
         }
+    }
+
+    /** A voice's sample pair on its way into `route`, through the harmonic
+     *  filters it passes (item 411, engine spec §12.4 `harm`): the bus's own,
+     *  then — for a layer bus — the named instrument's, which is a voice's too.
+     *  `rate` is the playback rate the voice read the sample at. */
+    private static void harmVoice(Engine e, Imix.Bus route, Voice v, double rate, double[] pair) {
+        if (route.harm != null) {
+            if (v.harm == null) v.harm = new Imix.HarmVoice();
+            harmOne(e, route, v.harm, v, rate, pair);
+        }
+        if (route.outlet != null && route.outlet.harm != null) {
+            if (v.harmOuter == null) v.harmOuter = new Imix.HarmVoice();
+            harmOne(e, route.outlet, v.harmOuter, v, rate, pair);
+        }
+    }
+
+    private static void harmOne(Engine e, Imix.Bus route, Imix.HarmVoice state, Voice v, double rate, double[] pair) {
+        Imix.HarmCfg h = route.harm;
+        state.ready(h, route.harmEpoch);
+        /* Two channels only where the voice read a stereo sample's two. */
+        boolean two = v.activeChanCount == 2 && v.fmRig == null && v.opl == null && v.psg == null && v.formant == null;
+        double f0 = Imix.harmRoot(h, state, rate, e.rate, v.activeSamplingRate, v.activeSampleDetune);
+        Imix.harmProcess(h, state, f0, two ? 2 : 1, pair);
+        if (!two) pair[1] = pair[0];
     }
 
     /* Finish frames [n0, n1) — one of the JS mixer's spans, which end where
@@ -227,14 +298,6 @@ final class Mixer {
         }
     }
 
-    /** The bus a voice mixes into (item 217), or null for the plain path: the
-     *  chain of the instrument the NOTE named — a metainstrument's, not its
-     *  layer's. */
-    private static Imix.Bus voiceRoute(Engine e, Voice v) {
-        if (e.imixCount == 0) return null;
-        return e.imixRoutes[(v.displayInst != 0 ? v.displayInst : v.instrumentId) & 0x3ff];
-    }
-
     /** Render one TRACKER_CHUNK into mixLeft/mixRight. */
     static boolean generateTrackerAudio(Engine e) {
         boolean advancing = e.isPlaying;
@@ -250,6 +313,7 @@ final class Mixer {
         if (advancing && e.firstRow) {
             e.firstRow = false;
             Row.applyTrackerRow(e);
+            Tick.applyTickEffects(e);
         }
         /* Instrument mixing chains (item 217): bring the route table up to
          * date with the blocks, the records and the channel layout (imixGen
@@ -278,14 +342,18 @@ final class Mixer {
                         /* what the row scheduled for the tick now starting (item 232) */
                         Tick.applyTickEvents(e);
                     }
+                    Tick.applyTickEffects(e);
                 }
             } else {
                 e.samplesIntoTick += 1.0;
                 if (e.samplesIntoTick >= spt) {
                     e.samplesIntoTick -= spt;
                     Tick.applyTrackerTick(e);
+                    Tick.applyTickEffects(e);
                 }
             }
+            /* An effector's steps fall where they fall, on a tick or between two. */
+            if (e.fx != null) e.fx.frame(e, spt);
             /* PSG quarter ticks (§5.5.4): the tick pass ran the first; each
              * later quarter runs at the first frame inside it, while a PSG
              * pair sounds. */
@@ -313,16 +381,17 @@ final class Mixer {
                     voice.faderCur = voice.fader; voice.faderAim = voice.fader; voice.faderLeft = 0;
                 }
                 /* Muted, and the fader's glide down has finished: frozen. */
-                if (!voice.active || (voice.fader == 255 && voice.faderCur == 255)) continue;
+                if (!voice.active || voice.fxKey || (voice.fader == 255 && voice.faderCur == 255)) continue;
                 Inst inst = e.instruments[voice.instrumentId];
                 Tick.advanceSampleModExtended(e, voice, spt);
+                double readRate = voice.currentPlaybackRate;
                 renderVoicePair(e, voice, inst, e.interpolationMode, spt, pair, n);
                 double sL = pair[0];
                 double sR = pair[1];
                 double instGv = inst.instGlobalVolume / 255.0;
                 double swingScale = 1.0 + voice.randomVolBias / 255.0;
                 voice.envVolMix += voice.envVolStep;
-                double effEnvVol = voice.hasVolEnv && voice.volEnvOn ? voice.envVolMix : 1.0;
+                double effEnvVol = voice.hasVolEnv ? voice.envVolMix : 1.0;
                 Sampler.advanceVolumeRamp(e, voice, e.volDiv);
                 Sampler.advancePitchRamp(e, voice, spt);
                 double fade = Sampler.advanceFadeout(voice);
@@ -366,6 +435,11 @@ final class Mixer {
                 Imix.Bus route = voiceRoute(e, voice);
                 if (route != null) {
                     route.fed = true;
+                    if (route.filters()) {
+                        harmVoice(e, route, voice, readRate, pair);
+                        sL = pair[0];
+                        sR = pair[1];
+                    }
                     if (spatial == null) {
                         route.sb.data[n] += sL * perVoiceGain * lGain * rampGain;
                         route.sb.data[TRACKER_CHUNK + n] += sR * perVoiceGain * rGain * rampGain;
@@ -399,13 +473,14 @@ final class Mixer {
                 if (bgFader == 255 && bg.faderCur == 255) continue; /* muted, glide finished */
                 Inst inst = e.instruments[bg.instrumentId];
                 if (bg.isLayerChild) Tick.advanceSampleModExtended(e, bg, spt);
+                double readRate = bg.currentPlaybackRate;
                 renderVoicePair(e, bg, inst, e.interpolationMode, spt, pair, n);
                 double sL = pair[0];
                 double sR = pair[1];
                 double instGv = inst.instGlobalVolume / 255.0;
                 double swingScale = 1.0 + bg.randomVolBias / 255.0;
                 bg.envVolMix += bg.envVolStep;
-                double effEnvVol = bg.hasVolEnv && bg.volEnvOn ? bg.envVolMix : 1.0;
+                double effEnvVol = bg.hasVolEnv ? bg.envVolMix : 1.0;
                 Sampler.advanceVolumeRamp(e, bg, e.volDiv);
                 Sampler.advancePitchRamp(e, bg, spt);
                 double fade = Sampler.advanceFadeout(bg);
@@ -446,6 +521,11 @@ final class Mixer {
                         (bg.opl != null && bg.fmRig == null ? 1.0 : bg.currentMixVolume) *
                         swingScale * instGv * faderGain * bg.layerMixGain * bg.activeAttenGain;
                     route.fed = true;
+                    if (route.filters()) {
+                        harmVoice(e, route, bg, readRate, pair);
+                        sL = pair[0];
+                        sR = pair[1];
+                    }
                     if (spatial == null) {
                         route.sb.data[n] += sL * bvol * lGain * rampGain;
                         route.sb.data[TRACKER_CHUNK + n] += sR * bvol * rGain * rampGain;

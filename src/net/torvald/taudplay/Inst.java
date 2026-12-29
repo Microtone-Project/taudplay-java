@@ -32,6 +32,8 @@ final class Inst {
     int cutoffOverride = -1, resonanceOverride = -1;
 
     Patch[] extraPatches;       /* null when none */
+    /** The `ILup` entry whose guard matches the record's own sample (Loops), or null. */
+    Loops.List loops;
     int patchCount;
     int patchMode;              /* PATCH_MODE_*, from the Ixmp entry header */
 
@@ -96,7 +98,8 @@ final class Inst {
     /** Byte 186 bit 6: Q's retrigger hands the outgoing sound to the background
      *  pool per the New Note Action instead of cutting it (spec §5.7). */
     boolean retrigFollowsNna() { return (instrumentFlag & 0x40) != 0; }
-    int vibratoWaveform() { return (instrumentFlag >> 2) & 0x07; }
+    /** Byte 186: bits 2…4 the waveform, bit 7 half a cycle on (LFO_WAVE_HALF). */
+    int vibratoWaveform() { return ((instrumentFlag >> 2) & 0x07) | ((instrumentFlag >> 4) & LFO_WAVE_HALF); }
     int sampleDetuneSigned() {
         int v = sampleDetune & 0xffff;
         return v >= 0x8000 ? v - 0x10000 : v;
@@ -122,6 +125,8 @@ final class Inst {
     }
     boolean isHighMeta() { return metaTier() == META_TIER_HIGH; }
     boolean filterSfMode() { return ((fadeoutHigh >> 4) & 1) != 0; }
+    /** The fade-out waits for the volume envelope (byte 173 bit 5). */
+    boolean fadeWaits() { return ((fadeoutHigh >> 5) & 1) != 0; }
     int defaultAzimuth() { return ((loopMode & 0x20) != 0 ? 256 : 0) | (defaultPan & 0xff); }
     int defaultElevation() {
         int b = reserved[3] & 0xff;
@@ -406,7 +411,7 @@ final class Inst {
         case 20: pfEnvLoop = (pfEnvLoop & 0x00ff) | (b << 8); break;
         case 171: instGlobalVolume = b & 0xff; break;
         case 172: volumeFadeoutLow = b & 0xff; break;
-        case 173: fadeoutHigh = b & 0x1f; break;
+        case 173: fadeoutHigh = b & 0x3f; break;
         case 174: volumeSwing = b & 0xff; break;
         case 175: vibratoSpeed = b & 0xff; break;
         case 176: vibratoSweep = b & 0xff; break;
@@ -526,7 +531,9 @@ final class Inst {
         int b0 = b[at] & 0xff;
         cutoffOverride = -1;
         resonanceOverride = -1;
-        boolean sentinel = ((sp >> 16) & 0xffff) == 0xffff;
+        /* A table or chip record: bit 31 of the sample pointer (file format
+         * §7: no pool reaches 2 GiB). */
+        boolean sentinel = (sp & 0x80000000L) != 0;
         if (sentinel && ((b0 >> 4) & 0x0f) == META_TYPE_OPL) { loadOplRecord(b, at); return; }
         if (sentinel && ((b0 >> 4) & 0x0f) == META_TYPE_PSG) { loadPsgRecord(b, at); return; }
         if (sentinel && ((b0 >> 4) & 0x0f) == META_TYPE_FORMANT) { loadFormantRecord(b, at); return; }

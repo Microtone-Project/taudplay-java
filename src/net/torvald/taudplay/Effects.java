@@ -24,41 +24,81 @@ final class Effects {
         }
     }
 
-    /** What the last tick pass laid over a note that was `was` — vibrato,
-     *  auto-vibrato, the pitch envelope — without a fine slide's lag, so a row
-     *  that moves the note keeps them (§8.8). An arpeggio or a glissando makes
-     *  the pitch step on purpose, so a row move under one starts from the bare
-     *  note. */
-    private static double heldPitchMods(Voice voice, double was) {
-        if (voice.arpActive || voice.glissandoOn || !(voice.renderPitch > 0)) return 0.0;
-        return voice.renderPitch - was - voice.fineSlideLag;
-    }
-
     /** A fine slide moved the note on the row's first tick, from `was` (§8.8,
      *  "A slide is motion, not an event"). The note moves at once; what SOUNDS
      *  hears the step across the row: the lag holds what is still to come,
-     *  each of the row's ticks takes its share and glides it over the tick. A
-     *  note struck on this row, a single-tick row, an arpeggio or a glissando:
-     *  the step is heard at once, as before. */
-    private static void fineSlideRetarget(Engine e, Voice voice, double was) {
-        double mods = heldPitchMods(voice, was);
-        int ticks = e.tickRate + e.finePatternDelayExtra;
-        boolean stepped = voice.snapPlaybackRate || voice.arpActive || voice.glissandoOn;
-        if (stepped || ticks <= 1) {
-            voice.fineSlideLag = 0.0;
-        } else {
-            voice.fineSlideLag -= voice.noteVal - was;
-            voice.fineSlideLag -= voice.fineSlideLag / ticks;
+     *  each of the row's ticks takes its share (Tick.fineSlideShare) and glides
+     *  it over the tick, as a coarse slide's step is glided, so a row of fine
+     *  slides is one line and not a staircase. A note struck on this row begins
+     *  at its slid pitch. */
+    private static void fineSlideLag(Voice voice, double was) {
+        if (voice.snapPlaybackRate) voice.fineSlideLag = 0.0;
+        else voice.fineSlideLag -= voice.noteVal - was;
+    }
+
+    /** A volume slide by 15 ($F0 up, $0F down; D, K and L) runs on the row's
+     *  first tick as well: Impulse Tracker's rule and Scream Tracker 3's
+     *  (IT_M_EFF.INC InitCommandD8, InitCommandD9). */
+    private static void slideBy15(Engine e, Voice voice, int nibbles) {
+        int step = nibbles == 0xf0 ? 0xf : nibbles == 0x0f ? -0xf : 0;
+        if (step == 0) return;
+        voice.noteVolume = iclamp(voice.noteVolume + step * e.volStep, 0, e.volMax);
+        voice.rowVolume = voice.noteVolume;
+    }
+
+    /** Z $Dxyz — the plumbing commands: one plain thing each, done to the lane,
+     *  that a converter needs and a song written in Taud does not. What is not
+     *  defined here does nothing, for ever: a file may hold one of a later
+     *  version's. */
+    private static void plumbing(Engine e, Voice voice, int vi, int what, int arg) {
+        switch (what) {
+        case 0x0:
+            /* $D000 — the glide stands still: its target and G's memory stay,
+             * so the next G or L goes on with it. */
+            if (arg == 0) voice.tonePortaSpeed = 0;
+            break;
+        /* $D100 — the row's instrument without a strike — and the setting $D11x
+         * are read with the row's instrument (Row.takeSample, waitForLoop), and
+         * $DFFF by the strike itself. */
+        case 0xf: {
+            /* $DFxx — the envelopes at tick $xx; $00 lets the note begin over,
+             * held again and unfaded, a stopped envelope running again (as
+             * InitPlayInstrument writes the flags afresh). A pattern delay's
+             * repetition does not put them back. */
+            double t = arg * 2.5 / e.bpm;
+            double[] sec = { t, t, t, t };
+            if (arg == 0xff || e.patternDelayActive) break;
+            forEachLayerTarget(e, voice, vi, v -> {
+                Envelope.seek(e, v, sec);
+                if (arg == 0) {
+                    v.volEnvOn = v.panEnvOn = v.pitchEnvOn = v.filterEnvOn = true;
+                    v.keyOff = false;
+                    v.noteFading = false;
+                    v.fadeoutVolume = 1.0;
+                    v.fadeoutMix = 1.0;
+                    v.fadeoutMixStep = 0.0;
+                }
+            });
+            break;
         }
-        voice.pitchGlideWhole = !stepped;
-        voice.playbackRate = Sampler.computePlaybackRate(e, voice,
-            dclamp(voice.noteVal + mods + voice.fineSlideLag, 0x20, 0xffff), e.tuningRatio);
+        default: break;
+        }
     }
 
     static void applyEffectRow(Engine e, Voice voice, int vi, int op, int rawArg, int ext, boolean hasExt) {
         switch (op) {
         case OP_NONE: break;
         case OP_COLON: break;
+        case OP_SLASH: {
+            /* A pattern delay's repetition leaves the envelopes to run on, but
+             * where S $Dx strikes the note again it puts them back too
+             * (Row.beginCell). */
+            int[] node = { (rawArg >> 8) & 0xff, rawArg & 0xff,
+                           hasExt ? (ext >> 8) & 0xff : Envelope.LEAVE, hasExt ? ext & 0xff : Envelope.LEAVE };
+            if (e.patternDelayActive && voice.cellTick == 0) break;
+            forEachLayerTarget(e, voice, vi, v -> Envelope.place(e, v, node));
+            break;
+        }
         case OP_7: break;
         case OP_1:
             e.updateGlobalBehaviour(rawArg >> 8);
@@ -116,17 +156,18 @@ final class Effects {
             int hi = (arg >> 8) & 0xff;
             int lo = hi & 0x0f;
             int hin = (hi >> 4) & 0x0f;
-            if (hi == 0xff || hi == 0xf0) {
+            if (hi == 0xff) {
                 voice.noteVolume = imin(voice.noteVolume + 0xf * e.volStep, e.volMax); voice.rowVolume = voice.noteVolume;
             } else if (hin == 0xf && lo != 0) {
                 voice.noteVolume = imax(voice.noteVolume - lo * e.volStep, 0); voice.rowVolume = voice.noteVolume;
             } else if (lo == 0xf && hin != 0) {
                 voice.noteVolume = imin(voice.noteVolume + hin * e.volStep, e.volMax); voice.rowVolume = voice.noteVolume;
             } else if (hin == 0 && lo != 0) {
-                voice.slideMode = 5; voice.slideArg = -lo;
+                voice.volSlide = -lo;
             } else if (lo == 0 && hin != 0) {
-                voice.slideMode = 5; voice.slideArg = hin;
+                voice.volSlide = hin;
             }
+            slideBy15(e, voice, hi);
             break;
         }
         case OP_E:
@@ -146,7 +187,7 @@ final class Effects {
                 voice.basePitch = voice.noteVal;
                 voice.amigaPeriod = -1.0;
                 voice.linearFreq = -1.0;
-                fineSlideRetarget(e, voice, was);
+                fineSlideLag(voice, was);
             } else {
                 voice.slideMode = up ? 2 : 1;
                 voice.slideArg = up ? arg : -arg;
@@ -186,8 +227,9 @@ final class Effects {
                 int off2 = resolveArg(ext, voice.mem.jExt2);
                 if (rawArg != 0) voice.mem.jExt1 = off1;
                 if (ext != 0) voice.mem.jExt2 = off2;
-                voice.arpOff1 = off1;
-                voice.arpOff2 = off2;
+                /* Signed: from $8000 on they go down. (The bytes below do not.) */
+                voice.arpOff1 = off1 - ((off1 & 0x8000) << 1);
+                voice.arpOff2 = off2 - ((off2 & 0x8000) << 1);
             } else {
                 int arg = resolveArg(rawArg, voice.mem.j);
                 if (rawArg != 0) voice.mem.j = arg;
@@ -207,6 +249,7 @@ final class Effects {
              * already. */
             if (lo != 0) voice.volColSlideDown = lo * e.volStep;
             else if (hi != 0) voice.volColSlideUp = hi * e.volStep;
+            slideBy15(e, voice, arg);
             break;
         }
         case OP_L: {
@@ -216,6 +259,7 @@ final class Effects {
             voice.tonePortaSpeed = voice.mem.g;
             if (lo != 0) voice.volColSlideDown = lo * e.volStep;
             else if (hi != 0) voice.volColSlideUp = hi * e.volStep;
+            slideBy15(e, voice, arg);
             break;
         }
         case OP_M:
@@ -229,7 +273,7 @@ final class Effects {
             int hi = (arg >> 8) & 0xff;
             int lo = hi & 0x0f;
             int hin = (hi >> 4) & 0x0f;
-            if (hi == 0xff || hi == 0xf0) voice.channelVolume = imin(voice.channelVolume + 0xf * e.volStep, e.volMax);
+            if (hi == 0xff) voice.channelVolume = imin(voice.channelVolume + 0xf * e.volStep, e.volMax);
             else if (hin == 0xf && lo != 0) voice.channelVolume = imax(voice.channelVolume - lo * e.volStep, 0);
             else if (lo == 0xf && hin != 0) voice.channelVolume = imin(voice.channelVolume + hin * e.volStep, e.volMax);
             else if (hin == 0 && lo != 0) voice.nSlideDir = -lo;
@@ -243,7 +287,7 @@ final class Effects {
             int hi = (arg >> 8) & 0xff;
             int lo = hi & 0x0f;
             int hin = (hi >> 4) & 0x0f;
-            if (hi == 0xff || hi == 0xf0) Spatial.applyPanSlide(e, voice, -0xf);
+            if (hi == 0xff) Spatial.applyPanSlide(e, voice, -0xf);
             else if (hin == 0xf && lo != 0) Spatial.applyPanSlide(e, voice, lo);
             else if (lo == 0xf && hin != 0) Spatial.applyPanSlide(e, voice, -hin);
             else if (hin == 0 && lo != 0) voice.chanPanSlideRight = lo;
@@ -355,6 +399,7 @@ final class Effects {
             if ((rawArg & 0xf000) == 0xf000) {
                 voice.funkMode = (rawArg >> 8) & 0xf;
                 voice.funkSpeed = rawArg & 0xff;
+                voice.funkOnRow = true;
                 break;
             }
             if ((rawArg & 0xf000) == 0xe000) {
@@ -364,6 +409,10 @@ final class Effects {
                  * trigger. An NNA ghost takes it along. */
                 int step = rawArg & 0xfff;
                 forEachLayerTarget(e, voice, vi, v -> v.activeFadeoutStep = step);
+                break;
+            }
+            if ((rawArg & 0xf000) == 0xd000) {
+                plumbing(e, voice, vi, (rawArg >> 8) & 0xf, rawArg & 0xff);
                 break;
             }
             if (e.tsSurroundModel == SURROUND_STEREO) break;
@@ -378,6 +427,55 @@ final class Effects {
         }
     }
 
+    /** S $3x/$4x/$5x's nibble and low byte → LFO_WAVE_*: x bits 0…1 the shape,
+     *  bit 3 the second set (ramp up, square up only, square down only, smooth
+     *  random), bit 2 the phase (not here); the low byte's bit 7 starts the
+     *  shape half a cycle on. Bit 6 is S $3x's own (vibratoWide). */
+    private static int lfoWaveOf(int x, int lo) {
+        int w = (x & 8) != 0 ? SECOND_WAVES[x & 3] : x & 3;
+        return w | ((lo & 0x80) != 0 ? LFO_WAVE_HALF : 0);
+    }
+    private static final int[] SECOND_WAVES =
+        { LFO_WAVE_RAMP_UP, LFO_WAVE_SQUARE_UP, LFO_WAVE_SQUARE_DOWN, LFO_WAVE_SMOOTH_RANDOM };
+
+    /* S $77…$7E stop an envelope, or let it go on. The flag is on its MOTION:
+     * the value it had stays in force (IT_MUSIC.ASM UpdateInstruments), and it
+     * goes on from where it stopped. */
+
+    private static void runVolEnv(Voice v, boolean run) {
+        if (v.volEnvOn == run) return;
+        double other = v.envVolWas;
+        v.volEnvOn = run;
+        v.envVolWas = v.envVolume;
+        v.envVolume = other;
+        v.envVolMix = v.envVolume;
+        v.envVolStep = 0.0;
+    }
+
+    private static void runPanEnv(Voice v, boolean run) {
+        if (v.panEnvOn == run) return;
+        double other = v.envPanWas;
+        v.panEnvOn = run;
+        v.envPanWas = v.envPan;
+        v.envPan = other;
+    }
+
+    private static void runPitchEnv(Voice v, boolean run) {
+        if (v.pitchEnvOn == run) return;
+        double other = v.envPitchWas;
+        v.pitchEnvOn = run;
+        v.envPitchWas = v.envPitchValue;
+        v.envPitchValue = other;
+    }
+
+    private static void runFilterEnv(Voice v, boolean run) {
+        if (v.filterEnvOn == run) return;
+        double other = v.envFilterWas;
+        v.filterEnvOn = run;
+        v.envFilterWas = v.envFilterValue;
+        v.envFilterValue = other;
+    }
+
     private static void applySEffect(Engine e, Voice voice, int vi, int arg) {
         int sub = (arg >> 12) & 0xf;
         int x = (arg >> 8) & 0xf;
@@ -387,17 +485,32 @@ final class Effects {
             break;
         case 0x1: voice.glissandoOn = x != 0; break;
         case 0x2: {
-            double was = voice.noteVal;
             voice.noteVal = dclamp(voice.noteVal + Tables.FINETUNE_OFFSET[x], 0x20, 0xffff);
             voice.basePitch = voice.noteVal;
             voice.amigaPeriod = -1.0;
             voice.linearFreq = -1.0;
-            voice.playbackRate = Sampler.computePlaybackRate(e, voice, voice.noteVal + heldPitchMods(voice, was), e.tuningRatio);
             break;
         }
-        case 0x3: voice.vibratoWave = x & 3; voice.vibratoRetrig = (x & 4) == 0; break;
-        case 0x4: voice.tremoloWave = x & 3; voice.tremoloRetrig = (x & 4) == 0; break;
-        case 0x5: voice.panbrelloWave = x & 3; voice.panbrelloRetrig = (x & 4) == 0; break;
+        case 0x3:
+            voice.vibratoWave = lfoWaveOf(x, arg);
+            voice.vibratoRetrig = (x & 4) == 0;
+            voice.vibratoWide = (arg & 0x40) != 0;
+            break;
+        case 0x4: voice.tremoloWave = lfoWaveOf(x, arg); voice.tremoloRetrig = (x & 4) == 0; break;
+        case 0x5: {
+            /* Alone of the three it starts its oscillator over where it stands,
+             * unless told to keep the phase: Impulse Tracker's S5x
+             * (IT_M_EFF.INC InitCommandS5x). To random and from it there is no
+             * phase to keep: that counts ticks (Tick). */
+            boolean counted = (voice.panbrelloWave & 7) == LFO_WAVE_RANDOM;
+            voice.panbrelloWave = lfoWaveOf(x, arg);
+            voice.panbrelloRetrig = (x & 4) == 0;
+            if (voice.panbrelloRetrig || counted != ((voice.panbrelloWave & 7) == LFO_WAVE_RANDOM)) {
+                voice.panbrelloLfoPos = 0;
+                voice.panbrelloSmooth.clear();
+            }
+            break;
+        }
         case 0x6: e.finePatternDelayExtra += x; break;
         case 0x7: {
             boolean isMeta = voice.metaForeground;
@@ -409,18 +522,13 @@ final class Effects {
             case 0x4: voice.nnaOverride = 2; break;
             case 0x5: voice.nnaOverride = 0; break;
             case 0x6: voice.nnaOverride = 3; break;
-            case 0x7: forEachLayerTarget(e, voice, vi, v -> v.volEnvOn = false); break;
-            case 0x8: forEachLayerTarget(e, voice, vi, v -> v.volEnvOn = true); break;
-            case 0x9: forEachLayerTarget(e, voice, vi, v -> v.panEnvOn = false); break;
-            case 0xa: forEachLayerTarget(e, voice, vi, v -> v.panEnvOn = true); break;
-            case 0xb: forEachLayerTarget(e, voice, vi, v -> {
-                if (v.hasPitchEnv) v.pitchEnvOn = false; else if (v.hasFilterEnv) v.filterEnvOn = false;
+            case 0x7: case 0x8: forEachLayerTarget(e, voice, vi, v -> runVolEnv(v, x == 0x8)); break;
+            case 0x9: case 0xa: forEachLayerTarget(e, voice, vi, v -> runPanEnv(v, x == 0xa)); break;
+            case 0xb: case 0xc: forEachLayerTarget(e, voice, vi, v -> {
+                if (v.hasPitchEnv) runPitchEnv(v, x == 0xc);
+                else if (v.hasFilterEnv) runFilterEnv(v, x == 0xc);
             }); break;
-            case 0xc: forEachLayerTarget(e, voice, vi, v -> {
-                if (v.hasPitchEnv) v.pitchEnvOn = true; else if (v.hasFilterEnv) v.filterEnvOn = true;
-            }); break;
-            case 0xd: forEachLayerTarget(e, voice, vi, v -> v.filterEnvOn = false); break;
-            case 0xe: forEachLayerTarget(e, voice, vi, v -> v.filterEnvOn = true); break;
+            case 0xd: case 0xe: forEachLayerTarget(e, voice, vi, v -> runFilterEnv(v, x == 0xe)); break;
             default: break;
             }
             break;
@@ -457,12 +565,16 @@ final class Effects {
             Spatial.applyPanSet(e, voice, arg & (e.tsSurroundModel == SURROUND_STEREO ? 0xff : 0x1ff));
             break;
         case 0xb:
+            /* A row and its pattern delay's repetitions are ONE visit: the first
+             * pass counts it and says where the song goes on, the others do
+             * neither (as FT2; PT, ST3 and IT count at every one). */
             if (x == 0) voice.loopStartRow = e.rowIndex;
+            else if (e.patternDelayActive) break;
             else if (voice.loopCount == 0) {
                 voice.loopCount = x;
                 e.pendingRowJump = voice.loopStartRow;
                 e.pendingRowJumpLocal = true;
-            } else if (!e.patternDelayActive) {
+            } else {
                 voice.loopCount--;
                 if (voice.loopCount > 0) {
                     e.pendingRowJump = voice.loopStartRow;
@@ -470,7 +582,7 @@ final class Effects {
                 }
             }
             break;
-        case 0xc: if (x != 0) voice.cutAtTick = x; break;
+        case 0xc: if (x != 0) voice.cutAtTick = x; break;  /* a tick of the ROW, a late cell's too */
         case 0xd: break;
         case 0xe:
             if (e.sexWinningChannel < 0) {
@@ -480,7 +592,7 @@ final class Effects {
             break;
         case 0xf:
             voice.invertSpeed = arg & 0xff;
-            voice.invertAccumulator = 0;
+            voice.invertOnRow = true;       /* (the count runs on, as n_funkoffset does) */
             break;
         default:
             break;

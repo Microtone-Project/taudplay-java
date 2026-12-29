@@ -77,6 +77,11 @@ final class Parse {
         LyricEntry[] lyrics = new LyricEntry[0];
         /* The `IPit` payload, inside projData (§9.18); pitchExtLen 0 = none. */
         int pitchExtOff, pitchExtLen;
+        /* …the `ILup` (§9.23), `IMod` (§9.25) and `IRel` (§9.22) payloads, and
+         * the `INam` table the guards of the last two are read against. */
+        int loopsOff, loopsLen, modsOff, modsLen, releaseOff, releaseLen, inamOff, inamLen;
+        /* …and the `PEfc` payload (§9.26). */
+        int effectorsOff, effectorsLen;
     }
 
     private static int rdU16(byte[] b, int o) { return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8); }
@@ -244,13 +249,17 @@ final class Parse {
             Decompress.Result img = Decompress.decompress(file, TAUD_HEADER_SIZE, (int) compSize, SAMPLEINST_SIZE);
             if (img == null) throw new Failure(TaudException.Kind.DECOMPRESS);
             /* Trim the pool to its last non-zero byte and slide the instrument
-             * bin down behind it; reads past the trimmed end are 0, as before. */
-            int used = SAMPLE_BIN_TOTAL;
+             * bin down behind it; reads past the trimmed end are 0, as before.
+             * The pool is 8…256 MiB, read off the image's length (§3); an image
+             * cut short is 0 from there on. */
+            int poolSize = imagePoolSize(img.len);
+            int used = poolSize;
             byte[] d = img.data;
+            if (d.length < poolSize + INSTBIN_SIZE) d = java.util.Arrays.copyOf(d, poolSize + INSTBIN_SIZE);
             while (used > 0 && d[used - 1] == 0) used--;
             byte[] shrunk = new byte[used + INSTBIN_SIZE];
             System.arraycopy(d, 0, shrunk, 0, used);
-            System.arraycopy(d, SAMPLE_BIN_TOTAL, shrunk, used, INSTBIN_SIZE);
+            System.arraycopy(d, poolSize, shrunk, used, INSTBIN_SIZE);
             doc.sampleInstImage = shrunk;
             doc.samplePoolLen = used;
         }
@@ -404,6 +413,36 @@ final class Parse {
             doc.pitchExtOff = sec.off;
             doc.pitchExtLen = sec.len;
         }
+        /* …and the sample loop lists (§9.23), for the same reason. */
+        sec = findSec(secs, "ILup");
+        if (sec != null) {
+            doc.loopsOff = sec.off;
+            doc.loopsLen = sec.len;
+        }
+        /* …what the instruments make of their lane's controllers (§9.25)… */
+        sec = findSec(secs, "IMod");
+        if (sec != null) {
+            doc.modsOff = sec.off;
+            doc.modsLen = sec.len;
+        }
+        /* …the project's effectors (§9.26)… */
+        sec = findSec(secs, "PEfc");
+        if (sec != null) {
+            doc.effectorsOff = sec.off;
+            doc.effectorsLen = sec.len;
+        }
+        /* …and the release triggers (§9.22): which instrument a note sounds as
+         * it is let go. They and `IMod` are guarded by the instruments' names. */
+        sec = findSec(secs, "IRel");
+        if (sec != null) {
+            doc.releaseOff = sec.off;
+            doc.releaseLen = sec.len;
+        }
+        sec = findSec(secs, "INam");
+        if (sec != null) {
+            doc.inamOff = sec.off;
+            doc.inamLen = sec.len;
+        }
         return doc;
     }
 
@@ -457,5 +496,13 @@ final class Parse {
         }
         /* …and the pitch extensions of the records and patches just loaded. */
         PitchExt.set(e, doc.projData, doc.pitchExtOff, doc.pitchExtLen);
+        /* …and the loop lists of the records and patches just loaded (§9.23). */
+        Loops.set(e, doc.projData, doc.loopsOff, doc.loopsLen);
+        /* …and the release triggers, each checked against the names (§9.22). */
+        Release.set(e, doc.projData, doc.releaseOff, doc.releaseLen, doc.projData, doc.inamOff, doc.inamLen);
+        /* …and what they make of the lanes' controllers, likewise (§9.25). */
+        Control.set(e, doc.projData, doc.modsOff, doc.modsLen, doc.projData, doc.inamOff, doc.inamLen);
+        /* …and the project's own effect commands (§9.26). */
+        Effector.set(e, doc.projData, doc.effectorsOff, doc.effectorsLen);
     }
 }

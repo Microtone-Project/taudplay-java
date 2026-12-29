@@ -15,6 +15,10 @@
  *   order 0: itrm → expd → equ1 → deq1 → tsh1 → comp → equ2 → deq2 → unis → satu → dlay → verb → limi → mxtl
  *   order 1: itrm → expd → equ1 → deq1 → tsh1 → comp → equ2 → deq2 → unis → satu → verb → dlay → limi → mxtl
  *
+ * …and ahead of either, outside the pipeline, the harmonic filter (`harm`, item
+ * 411): it runs on each VOICE that mixes into the bus, by that voice's own root,
+ * as the mixer adds it (harmProcess; Mixer).
+ *
  * Everything that accumulates (an LFO's phase, a pitch shifter's sweep, a
  * tape delay's glide, its wow and flutter) is integer arithmetic on 16.16
  * quantities, held in longs where the JS holds exact binary64 integers;
@@ -75,13 +79,14 @@ final class Imix {
     private static final int LFO_SAW_UP = 3;
     private static final int LFO_SAW_DOWN = 4;
     private static final int LFO_RANDOM = 5;
-    private static final int LFO_WAVES = 6;
+    private static final int LFO_SMOOTH_RANDOM = 6;
+    private static final int LFO_WAVES = 7;
 
     private static final int DEQ_LOW_SHELF_BAND = 0;
     private static final int DEQ_HIGH_SHELF_BAND = 1;
 
     private static final String[] FOURCC = {
-        "itrm", "expd", "equ1", "deq1", "tsh1", "comp", "equ2", "deq2", "unis", "satu", "dlay", "verb", "limi", "mxtl"
+        "itrm", "expd", "equ1", "deq1", "tsh1", "comp", "equ2", "deq2", "unis", "satu", "dlay", "verb", "limi", "mxtl", "harm"
     };
 
     private static final int[][] PIPELINES = {
@@ -94,7 +99,7 @@ final class Imix {
     /** Equipment whose wet/dry byte means something; everything else must carry 0. */
     private static boolean wetApplicable(int k) {
         return k == IMX_EXPD || k == IMX_TSH1 || k == IMX_COMP || k == IMX_UNIS || k == IMX_SATU || k == IMX_DLAY
-            || k == IMX_VERB;
+            || k == IMX_VERB || k == IMX_HARM;
     }
 
     private static boolean isCutShape(int shape) { return shape == EQ_HIGH_PASS || shape == EQ_LOW_PASS; }
@@ -141,6 +146,8 @@ final class Imix {
     static final class Dlay { boolean sync, pingPong, pingRight; long time; float feedback, highCut, lowCut, wow, driveDb; }
     static final class Lim { boolean truePeak; float ceilingDb, releaseMs, gainDb; }
     static final class Mx { boolean swap, invL, invR, removeDc; float gainDb, width; }
+    /** gainDb[k] is harmonic k + 1's; −∞ removes it. */
+    static final class Harm { int n; float width, stretch, cents; float[] gainDb = {}; }
 
     /** One piece of equipment, normalised (normaliseEquipment): every float a
      *  binary32, every 16.16 quantity an integer. Only the kind's own part is
@@ -160,6 +167,7 @@ final class Imix {
         final Dlay dlay = new Dlay();
         final Lim lim = new Lim();
         final Mx mx = new Mx();
+        final Harm harm = new Harm();
     }
 
     /** One IMix block (§9.15): what playback reads of it. Equipment this
@@ -219,7 +227,7 @@ final class Imix {
     }
 
     private static final double[] DEQ_DEFAULT_FREQS = { 100, 8000, 250, 1000, 3000, 6000 };
-    private static final int[] FIXED = { 8, 48, 0, 296, 0, 0, 0, 296, 44, 24, 32, 24, 20, 16 };
+    private static final int[] FIXED = { 8, 48, 0, 296, 0, 0, 0, 296, 44, 24, 32, 24, 20, 16, 0 };
 
     /** Decode one known, version-0 payload at p, normalised (decodeEquipment +
      *  normaliseEquipment); false on a contradiction. */
@@ -405,6 +413,27 @@ final class Imix {
             e.dlay.wow = clampf(rdF32(b, p + 24), 0, 1, 0.2);
             e.dlay.driveDb = clampf(rdF32(b, p + 28), 0, 24, 3);
             return true;
+        case IMX_HARM: {
+            /* n gains, then the editor's recipe (U16 length + its bytes), which
+             * playback never reads. */
+            if (len < 22) return false;
+            int n = b[p + 4] & 0xff;
+            if (n > IMX_HARM_MAX || len < 22 + 4 * n) return false;
+            int g = 20 + 4 * n;
+            if (len != 22 + 4 * n + ((b[p + g] & 0xff) | ((b[p + g + 1] & 0xff) << 8))) return false;
+            e.harm.n = n;
+            e.harm.width = clampf(rdF32(b, p + 8), 0.1, 10, 1);
+            e.harm.stretch = clampf(rdF32(b, p + 12), 0, 0.05, 0);
+            e.harm.cents = clampf(rdF32(b, p + 16), -2400, 2400, 0);
+            e.harm.gainDb = new float[n];
+            for (int i = 0; i < n; i++) {
+                double v = rdF32(b, p + 20 + 4 * i);
+                /* −∞ removes the harmonic; anything else is clamped to −96…+24. */
+                e.harm.gainDb[i] = v == Double.NEGATIVE_INFINITY ? Float.NEGATIVE_INFINITY
+                    : isnan(v) ? 0.0f : (float) (v < -96 ? -96 : v > 24 ? 24 : v);
+            }
+            return true;
+        }
         case IMX_LIMI:
             e.lim.truePeak = (b[p + 4] & 1) != 0;
             e.lim.ceilingDb = clampf(rdF32(b, p + 8), -24, 0, -1);
@@ -531,19 +560,49 @@ final class Imix {
         double[] dryBuf;
     }
 
-    /** One LFO: a U32 phase, a waveform, and (for S&H) its own random stream. */
+    /** One LFO: a U32 phase, a waveform, and (for the randoms) its own random
+     *  stream: `held` the value drawn at the last wrap, and for smooth random
+     *  `from` the value it glides from towards `held` over the cycle. */
     static final class Lfo {
         final LfoParams p = new LfoParams();
         long phase, inc;
         int kSync = -1, kBpm = -1, kFs = -1;
         long kRate = -1;
-        double held;
+        double held, from;
         int rng = 0x9e3779b9;
 
         Lfo() { p.rate = FX16 / 2; }
 
-        void configure(LfoParams q) { p.copyFrom(q); kSync = -1; }
-        void reset() { phase = 0; held = 0; rng = 0x9e3779b9; }
+        /** A change of waveform INTO smooth random sets it out from where the
+         *  LFO stands, towards a fresh target. */
+        void configure(LfoParams q) {
+            boolean was = p.wave == LFO_SMOOTH_RANDOM;
+            double at = value();
+            p.copyFrom(q);
+            kSync = -1;
+            if (q.wave == LFO_SMOOTH_RANDOM && !was) { from = at; draw(); }
+        }
+
+        /** Smooth random sets out from 0 towards its first draw at once; random
+         *  holds 0 for its first cycle, as it always did. */
+        void reset() {
+            phase = 0; held = 0; from = 0; rng = 0x9e3779b9;
+            if (p.wave == LFO_SMOOTH_RANDOM) draw();
+        }
+
+        /** A retrigger puts the phase back to 0; smooth random glides on from
+         *  the value it had reached, towards the same target, so it never jumps. */
+        void retrigger() {
+            if (p.wave == LFO_SMOOTH_RANDOM) from = value();
+            phase = 0;
+        }
+
+        /** A wrap: random holds a fresh value, smooth random heads for one from
+         *  the value it had arrived at. */
+        private void wrap() {
+            if (p.wave == LFO_SMOOTH_RANDOM) { from = held; draw(); }
+            else if (p.wave == LFO_RANDOM) draw();
+        }
 
         /** Phase increment per sample (lfoIncrement): floor(R·2^16 / fs) in Hz
          *  mode, floor(2^51·bpm / (5·P·fs)) in sync mode, at most 2^31 − 1. */
@@ -580,7 +639,7 @@ final class Imix {
         void step() {
             long next = phase + inc;
             if (next >= TWO32I) {
-                if (p.wave == LFO_RANDOM) draw();
+                wrap();
                 phase = next - TWO32I;
             } else {
                 phase = next;
@@ -590,7 +649,7 @@ final class Imix {
         void skip(int n) {
             long total = phase + inc * n;
             long wraps = total >> 32;
-            if (p.wave == LFO_RANDOM) for (long i = 0; i < wraps; i++) draw();
+            for (long i = 0; i < wraps; i++) wrap();
             phase = total - wraps * TWO32I;
         }
 
@@ -602,6 +661,7 @@ final class Imix {
             case LFO_SQUARE: return ph < 0.5 ? 1 : -1;
             case LFO_SAW_UP: return 2 * ph - 1;
             case LFO_SAW_DOWN: return 1 - 2 * ph;
+            case LFO_SMOOTH_RANDOM: return from + (held - from) * (0.5 - 0.5 * js_cos(PI * ph));
             default: return held;
             }
         }
@@ -1365,8 +1425,8 @@ final class Imix {
         }
 
         void retrigger() {
-            if (p.unis.detuneLfo.retrigger) lfoD.phase = 0;
-            if (p.unis.widthLfo.retrigger) lfoW.phase = 0;
+            if (p.unis.detuneLfo.retrigger) lfoD.retrigger();
+            if (p.unis.widthLfo.retrigger) lfoW.retrigger();
         }
 
         int memory() { return len; }
@@ -1820,6 +1880,10 @@ final class Imix {
         boolean idle = true;
         int silentRun, idleAfter;
         final Ctx ctx = new Ctx();
+        /* The harmonic filter the bus's voices run (made the first time it is
+         * in circuit), whether it is, and whether it has just come in. */
+        private HarmCfg harm;
+        private boolean harmOn, harmFresh;
 
         Chain(Block block, int rate, int nch, boolean stereo, boolean ambisonic) {
             this.rate = rate;
@@ -1860,7 +1924,7 @@ final class Imix {
             int memory = 0;
             for (int i = 0; i < nActive; i++) was[active[i]] = true;
             nActive = 0;
-            for (int i = 0; i < IMX_KINDS; i++) {
+            for (int i = 0; i < IMX_PIPE_LEN; i++) {
                 int k = order[i];
                 Equipment e = b.eq[k];
                 if (!e.present || e.bypass) continue;     /* bypassed equipment is not processed at all */
@@ -1873,7 +1937,27 @@ final class Imix {
                 memory += stage[k].memory();
             }
             idleAfter = memory + (int) js_round(IMX_IDLE_MARGIN_SEC * rate);
+            /* The harmonic filter is the voices', not the bus's: kept here for them. */
+            Equipment h = b.eq[IMX_HARM];
+            boolean on = h.present && !h.bypass;
+            if (on) {
+                if (harm == null) harm = new HarmCfg();
+                harm.configure(h, rate);
+                if (!harmOn) harmFresh = true;
+            }
+            harmOn = on;
         }
+
+        /** Whether the harmonic filter has come (back) into circuit since the
+         *  last call. */
+        boolean takeHarmFresh() {
+            boolean fresh = harmFresh;
+            harmFresh = false;
+            return fresh;
+        }
+
+        /** The harmonic filter the bus's voices pass through, or null. */
+        HarmCfg harm() { return harmOn ? harm : null; }
 
         /** Clear every delay line, envelope and phase (a transport reset). */
         void reset() {
@@ -1949,15 +2033,205 @@ final class Imix {
         }
     }
 
+    /* ── the harmonic filter (item 411; engine spec §12.4 `harm`) ──
+     * Not a stage of the chain: every voice mixing into a bus whose block holds
+     * it in circuit is filtered by its own root as the mixer adds it. Harmonic n
+     * is turned down to 0 Hz by its own phase, smoothed by two one-poles a
+     * twentieth of the root wide (× the width), turned back up and added in at
+     * its amount — a notch (or a peak) that follows the note through every slide
+     * and vibrato with nothing to recompute. The harmonics run in series,
+     * ascending. A recording's partial is seldom exactly where the note says, and
+     * the notch is only as deep as it is on target: each harmonic's FREQUENCY
+     * LOOP reads how fast the harmonic it holds still turns and moves itself
+     * there, by up to half its width — once the filter has settled, or it would
+     * chase the filter's own onset. */
+
+    private static final double HARM_BW = 0.3141592653589793;   /* 2π · 0.05 */
+    private static final int HARM_ST = 11;                      /* doubles per harmonic */
+    private static final double HARM_SETTLE = 4.0;              /* the loop listens after this many time constants */
+    private static final double HARM_P_FLOOR = 1e-14;           /* the loop listens only above this power */
+
+    /** sin((2π · i) / 4096), and one more for the interpolation. */
+    private static final double[] HARM_SIN = new double[4097];
+    static { for (int k = 0; k <= 4096; k++) HARM_SIN[k] = js_sin((6.283185307179586 * k) / 4096.0); }
+
+    /** A block's harmonic filter as the voices run it: per harmonic its amount a
+     *  (0 = left alone) and multiple m, and what the root and the bandwidth are
+     *  computed with. */
+    static final class HarmCfg {
+        int n;
+        final double[] a = new double[IMX_HARM_MAX], m = new double[IMX_HARM_MAX];
+        double kA;              /* (0.3141592653589793 · width) / fs */
+        double kL;              /* the lock range against the root: 0.025 · width */
+        double kF;              /* the frequency loop's gain: 0.1 · fs */
+        double cents;           /* the root offset, cents */
+        double hiLim, fadeBand; /* 0.45 fs, 0.05 fs */
+        int fs;
+
+        void configure(Equipment e, int fs) {
+            double wet = 1.0 - e.dry / 255.0;
+            double b = e.harm.stretch;
+            n = e.harm.n;
+            for (int k = 0; k < n; k++) {
+                double g = e.harm.gainDb[k];
+                int h = k + 1;
+                a[k] = g == Double.NEGATIVE_INFINITY ? -wet : (Mastering.dbToGain(g) - 1.0) * wet;
+                m[k] = (double) h * sqrt(1.0 + b * (double) (h * h));
+            }
+            kA = (HARM_BW * e.harm.width) / fs;
+            kL = 0.025 * e.harm.width;
+            kF = 0.1 * fs;
+            cents = e.harm.cents;
+            hiLim = 0.45 * fs;
+            fadeBand = 0.05 * fs;
+            this.fs = fs;
+        }
+    }
+
+    /** One voice's harmonic filter: per harmonic a U32 phase, per channel the
+     *  complex states u and v, and the frequency loop's power P and correction
+     *  δ (Hz); `live` says which harmonics hold state. */
+    static final class HarmVoice {
+        int epoch;              /* the bus's harmEpoch it was cleared for; 0 = clear it */
+        private int[] theta = {};
+        private double[] st = {};   /* [n][u, v of channel 0, u, v of channel 1 (re, im), P, δ, age] */
+        private boolean[] live = {};
+        private double f0Key, kAKey, alpha;                     /* the bandwidth's cache */
+        private double powCents = Double.NaN, powDet = Double.NaN, powVal;  /* the root's cache */
+
+        /** Make the state big enough for `h` and cleared for `epoch` when it was
+         *  cleared for another. */
+        void ready(HarmCfg h, int epoch) {
+            if (theta.length < h.n) {
+                /* The harmonics this growth adds hold nothing yet. */
+                int cap = h.n < 16 ? 16 : h.n;
+                theta = java.util.Arrays.copyOf(theta, cap);
+                live = java.util.Arrays.copyOf(live, cap);
+                st = java.util.Arrays.copyOf(st, HARM_ST * cap);
+            }
+            if (this.epoch != epoch) {
+                java.util.Arrays.fill(theta, 0);
+                java.util.Arrays.fill(live, false);
+                java.util.Arrays.fill(st, 0.0);
+                f0Key = Double.NaN;
+                kAKey = Double.NaN;
+                this.epoch = epoch;
+            }
+        }
+    }
+
+    /** The root of a voice that read its sample at `rate` (engine spec §12.4):
+     *  the pitch it plays, 0 when it has none. */
+    static double harmRoot(HarmCfg h, HarmVoice hv, double rate, int fs, int samplingRate, double detune) {
+        if (!(samplingRate > 0)) return 0.0;
+        if (h.cents != hv.powCents || detune != hv.powDet) {
+            hv.powCents = h.cents;
+            hv.powDet = detune;
+            hv.powVal = js_pow(2.0, h.cents / 1200.0 - detune / 4096.0);
+        }
+        double f0 = (((LINEAR_FREQ_C4_HZ * fabs(rate)) * fs) / samplingRate) * hv.powVal;
+        return isfinite(f0) ? f0 : 0.0;
+    }
+
+    /** One sample of a voice: x[0] (and x[1] when nch is 2) filtered in place,
+     *  the voice's root being f0. */
+    static void harmProcess(HarmCfg h, HarmVoice hv, double f0, int nch, double[] x) {
+        final double[] T = HARM_SIN, st = hv.st;
+        double y0 = x[0], y1 = nch == 2 ? x[1] : 0.0;
+        if (f0 != hv.f0Key || h.kA != hv.kAKey) {
+            hv.f0Key = f0;
+            hv.kAKey = h.kA;
+            hv.alpha = 1.0 - js_exp(-(h.kA * f0));
+        }
+        final double alpha = hv.alpha;
+        for (int k = 0; k < h.n; k++) {
+            double a = h.a[k], f = 0.0;
+            int s0 = HARM_ST * k;
+            boolean on = false;
+            if (a != 0.0) {
+                f = h.m[k] * f0 + st[s0 + 9];
+                on = f > 0.0 && f < h.hiLim;
+            }
+            if (!on) {
+                /* Not active: held, and holding nothing. */
+                if (hv.live[k]) {
+                    hv.live[k] = false;
+                    java.util.Arrays.fill(st, s0, s0 + HARM_ST, 0.0);
+                }
+                continue;
+            }
+            hv.live[k] = true;
+            double w = (h.hiLim - f) / h.fadeBand;
+            if (w > 1.0) w = 1.0;
+            int th = hv.theta[k];
+            int j = th >>> 20;
+            double q = (double) (th & 0xfffff) / 1048576.0;
+            double s = T[j] + (T[j + 1] - T[j]) * q;
+            int tc = th + 0x40000000;
+            j = tc >>> 20;
+            q = (double) (tc & 0xfffff) / 1048576.0;
+            double c = T[j] + (T[j + 1] - T[j]) * q;
+            double aw = a * w;
+            /* In series: each harmonic is taken from what the ones below it left,
+             * so a removed harmonic is an exact zero of the whole and no other
+             * harmonic's filter can leak it back in. Channel 0: */
+            double zr = y0 * c, zi = -(y0 * s), vr = st[s0 + 2], vi = st[s0 + 3];
+            st[s0] = st[s0] + alpha * (zr - st[s0]);
+            st[s0 + 1] = st[s0 + 1] + alpha * (zi - st[s0 + 1]);
+            st[s0 + 2] = st[s0 + 2] + alpha * (st[s0] - st[s0 + 2]);
+            st[s0 + 3] = st[s0 + 3] + alpha * (st[s0 + 1] - st[s0 + 3]);
+            double p = 2.0 * (st[s0 + 2] * c - st[s0 + 3] * s);
+            y0 = y0 + aw * p;
+            double cross = st[s0 + 3] * vr - st[s0 + 2] * vi;   /* Im(v · conj(v before)) */
+            double pw = st[s0 + 2] * st[s0 + 2] + st[s0 + 3] * st[s0 + 3];
+            if (nch == 2) {
+                zr = y1 * c; zi = -(y1 * s); vr = st[s0 + 6]; vi = st[s0 + 7];
+                st[s0 + 4] = st[s0 + 4] + alpha * (zr - st[s0 + 4]);
+                st[s0 + 5] = st[s0 + 5] + alpha * (zi - st[s0 + 5]);
+                st[s0 + 6] = st[s0 + 6] + alpha * (st[s0 + 4] - st[s0 + 6]);
+                st[s0 + 7] = st[s0 + 7] + alpha * (st[s0 + 5] - st[s0 + 7]);
+                p = 2.0 * (st[s0 + 6] * c - st[s0 + 7] * s);
+                y1 = y1 + aw * p;
+                cross = cross + (st[s0 + 7] * vr - st[s0 + 6] * vi);
+                pw = pw + (st[s0 + 6] * st[s0 + 6] + st[s0 + 7] * st[s0 + 7]);
+            }
+            hv.theta[k] = th + (int) (long) floor((f * TWO32) / h.fs);
+            /* The frequency loop: v turning means the partial is off by that much
+             * — move toward it, never past half the width from the note's. */
+            st[s0 + 8] = st[s0 + 8] + alpha * (pw - st[s0 + 8]);
+            st[s0 + 10] = st[s0 + 10] + alpha;      /* how settled the harmonic's filter is */
+            if (st[s0 + 8] > HARM_P_FLOOR && st[s0 + 10] > HARM_SETTLE) {
+                double lim = h.kL * f0;
+                double d = st[s0 + 9] + (h.kF * alpha) * (cross / st[s0 + 8]);
+                st[s0 + 9] = d > lim ? lim : d < -lim ? -lim : d;
+            }
+        }
+        x[0] = y0;
+        if (nch == 2) x[1] = y1;
+    }
+
     /* ── buses and routing (InstrumentBus, syncImixRoutes) ── */
 
     /** One bus on the playhead (InstrumentBus): a chunk of channel-major
      *  binary64 in the song's own channel layout — `sb` is filled the way the
      *  master object bus is, through the same renderer gains — and the chain
      *  that runs over it. In bus mode `slots` lists every instrument sharing
-     *  it, ascending. */
+     *  it, ascending.
+     *
+     *  A LAYER bus (§12.4 Routing) carries the voices of layers a metainstrument
+     *  with a chain of its own resolved notes to: its output goes into `outlet`,
+     *  that metainstrument's bus, instead of the mix. One per (layer's bus,
+     *  outlet): a layer under two metainstruments with different chains has two. */
     static final class Bus {
         int slot;
+        Bus outlet;             /* null: the mix */
+        int outletSlot;         /* outlet.slot, or 0 */
+        boolean struck;         /* a layer note struck through it since it last ran */
+        /* The block's harmonic filter while it is in circuit, or null; a new
+         * epoch (engine-wide, never 0) each time it comes into circuit, which
+         * clears every voice's state as it next passes. */
+        HarmCfg harm;
+        int harmEpoch;
         int[] slots = new int[4];
         int nSlots;
         int blockId;
@@ -1972,6 +2246,13 @@ final class Imix {
             if (nSlots == slots.length) slots = java.util.Arrays.copyOf(slots, slots.length * 2);
             slots[nSlots++] = s;
         }
+        boolean hasSlot(int s) {
+            for (int k = 0; k < nSlots; k++) if (slots[k] == s) return true;
+            return false;
+        }
+
+        /** Does a voice on its way into this bus pass a harmonic filter? */
+        boolean filters() { return harm != null || (outlet != null && outlet.harm != null); }
     }
 
     /** Which render target the master bus is built on: none (the stereo
@@ -2008,54 +2289,131 @@ final class Imix {
         return bus;
     }
 
-    /** Rebuild the route table from the blocks and the instruments. A slot
-     *  gets a bus when its record names a block that exists and is engaged;
-     *  in bus mode the first slot naming the block makes the bus and every
-     *  later one joins it. A bus that survives — same first slot, same render
-     *  target — keeps its chain and is only re-set. */
+    /** A bus for `slot` on `block`, feeding `outlet` (null: the mix): the old one
+     *  when it survives — same first slot, same outlet, same render target — its
+     *  chain only re-set; else a new one. */
+    private static Bus busTake(Engine e, Bus[] old, int slot, Bus outlet, Block block, Object renderer, int nch) {
+        int outletSlot = outlet != null ? outlet.slot : 0;
+        Bus bus = null;
+        for (int i = 0; i < old.length; i++) {
+            Bus o = old[i];
+            if (o != null && o.slot == slot && o.outletSlot == outletSlot) {
+                if (java.util.Objects.equals(o.renderer, renderer) && o.nch == nch) { bus = o; old[i] = null; }
+                break;
+            }
+        }
+        if (bus != null) {
+            bus.blockId = block.id;
+            bus.chain.setBlock(block);
+        } else {
+            bus = busNew(e, slot, block);
+        }
+        /* Its harmonic filter, under a new epoch when it has just come into
+         * circuit — which clears every voice's state as it next passes. */
+        boolean fresh = bus.chain.takeHarmFresh();
+        bus.harm = bus.chain.harm();
+        if (bus.harm != null && (fresh || bus.harmEpoch == 0)) {
+            if (++e.harmEpochNext == 0) e.harmEpochNext = 1;
+            bus.harmEpoch = e.harmEpochNext;
+        }
+        bus.outlet = outlet;
+        bus.outletSlot = outletSlot;
+        bus.struck = false;
+        bus.nSlots = 0;
+        return bus;
+    }
+
+    /** The engaged block a slot names, or null. */
+    private static Block engagedBlock(Engine e, int slot) {
+        int id = e.instruments[slot].imixId();
+        Block block = id != 0 ? e.imixBlocks[id] : null;
+        return block != null && blockEngaged(block) ? block : null;
+    }
+
+    /** A layer under a metainstrument whose bus is `outlet` (§12.4 Routing). */
+    private static final class LayerPair {
+        final int layer;
+        final Bus outlet;
+        LayerPair(int layer, Bus outlet) { this.layer = layer; this.outlet = outlet; }
+    }
+
+    /** Rebuild the route table from the blocks and the instruments. A slot gets
+     *  a bus when its record names a block that exists and is engaged; in bus
+     *  mode the first slot naming the block makes the bus and every later one
+     *  joins it. A bus that survives — same first slot, same render target —
+     *  keeps its chain and is only re-set.
+     *
+     *  Then the LAYER buses (engine spec §12.4 Routing): a layer whose block is
+     *  engaged, under a layered metainstrument that has a bus, gets a bus of its
+     *  own (or its block's, in bus mode) feeding that metainstrument's — one per
+     *  outlet. They run first, in (layer, outlet) order; the instruments' own
+     *  buses follow in ascending slot order, as they always did. A layer under a
+     *  metainstrument WITHOUT a bus mixes into its own instrument bus, and a
+     *  layer without one into the metainstrument's, so neither needs a layer
+     *  bus. */
     static void syncRoutes(Engine e) {
-        Bus[] old = e.imixList;
-        int oldCount = e.imixCount;
-        Bus[] oldBySlot = new Bus[1024];
+        Bus[] old = java.util.Arrays.copyOf(e.imixList, e.imixCount);
         Bus[] shared = new Bus[256];
         Object renderer = currentRenderer(e);
         int nch = e.spatial == null ? 2 : e.spatial.numChannels;
         e.imixSyncedGen = e.imixGen;
         e.imixRenderer = renderer;
-        for (int i = 0; i < oldCount; i++) oldBySlot[old[i].slot] = old[i];
-        Bus[] list = new Bus[8];
-        int count = 0;
         java.util.Arrays.fill(e.imixRoutes, null);
+        java.util.Arrays.fill(e.imixLayerRoutes, null);
+
+        /* The instruments' own buses, ascending by slot. */
+        java.util.ArrayList<Bus> tops = new java.util.ArrayList<>();
         for (int slot = 1; slot < 1024; slot++) {
-            int id = e.instruments[slot].imixId();
-            if (id == 0) continue;
-            Block block = e.imixBlocks[id];
-            if (block == null || !blockEngaged(block)) continue;
-            if (block.bus && shared[id] != null) {
-                shared[id].addSlot(slot);
-                continue;
+            Block block = engagedBlock(e, slot);
+            if (block == null) continue;
+            Bus bus = block.bus ? shared[block.id & 0xff] : null;
+            if (bus == null) {
+                bus = busTake(e, old, slot, null, block, renderer, nch);
+                if (block.bus) shared[block.id & 0xff] = bus;
+                tops.add(bus);
             }
-            Bus bus = oldBySlot[slot];
-            if (bus != null && java.util.Objects.equals(bus.renderer, renderer) && bus.nch == nch) {
-                oldBySlot[slot] = null;
-                bus.blockId = id;
-                bus.chain.setBlock(block);
-            } else {
-                bus = busNew(e, slot, block);
-            }
-            bus.nSlots = 0;
             bus.addSlot(slot);
-            if (block.bus) shared[id] = bus;
-            if (count == list.length) list = java.util.Arrays.copyOf(list, list.length * 2);
-            /* Made in ascending slot order: the order the buses join the mix. */
-            list[count++] = bus;
+            e.imixRoutes[slot] = bus;
         }
-        e.imixList = list;
-        e.imixCount = count;
-        for (int i = 0; i < count; i++) {
-            Bus bus = list[i];
-            for (int k = 0; k < bus.nSlots; k++) e.imixRoutes[bus.slots[k]] = bus;
+
+        /* Every (layer with a block, metainstrument with a bus) pair. */
+        java.util.ArrayList<LayerPair> pairs = new java.util.ArrayList<>();
+        for (int slot = 1; slot < 1024; slot++) {
+            Meta meta = e.instruments[slot].meta;
+            Bus outlet = e.imixRoutes[slot];
+            if (outlet == null || meta == null || meta.type != META_TYPE_LAYERED) continue;
+            for (int k = 0; k < meta.count; k++) {
+                int layer = meta.layers[k].instIdx;
+                if (layer <= 0 || layer >= 1024 || engagedBlock(e, layer) == null) continue;
+                pairs.add(new LayerPair(layer, outlet));
+            }
         }
+        pairs.sort((a, b) -> a.layer != b.layer ? a.layer - b.layer : a.outlet.slot - b.outlet.slot);
+        java.util.ArrayList<Bus> list = new java.util.ArrayList<>();
+        LayerPair last = null;
+        for (LayerPair pr : pairs) {
+            /* The same pair twice (a layer listed twice): one entry. */
+            if (last != null && last.layer == pr.layer && last.outlet == pr.outlet) continue;
+            last = pr;
+            Block block = engagedBlock(e, pr.layer);
+            Bus bus = null;
+            /* In bus mode, the bus its block already has into this outlet. */
+            if (block.bus) for (Bus b : list) if (b.outlet == pr.outlet && b.blockId == block.id) { bus = b; break; }
+            if (bus == null) {
+                bus = busTake(e, old, pr.layer, pr.outlet, block, renderer, nch);
+                list.add(bus);
+            }
+            if (!bus.hasSlot(pr.layer)) bus.addSlot(pr.layer);
+            Bus[] own = e.imixLayerRoutes[pr.layer];
+            own = own == null ? new Bus[1] : java.util.Arrays.copyOf(own, own.length + 1);
+            own[own.length - 1] = bus;
+            e.imixLayerRoutes[pr.layer] = own;
+        }
+
+        /* The order they run in: every layer bus before the bus it feeds. */
+        list.addAll(tops);
+        e.imixList = list.toArray(new Bus[0]);
+        e.imixCount = e.imixList.length;
     }
 
     /** The project's blocks (setImix): replaces the whole set. */
@@ -2068,7 +2426,13 @@ final class Imix {
     /** Every chain's running state goes with a transport reset; so do the
      *  note flags. */
     static void resetChains(Engine e) {
-        for (int i = 0; i < e.imixCount; i++) e.imixList[i].chain.reset();
+        for (int i = 0; i < e.imixCount; i++) {
+            e.imixList[i].chain.reset();
+            e.imixList[i].struck = false;
+        }
         java.util.Arrays.fill(e.imixTrig, false);
+        for (int i = 0; i < MAX_VOICES; i++) e.voices[i].imixStruck = false;
+        for (int i = 0; i < e.bgCount; i++) e.bg[i].imixStruck = false;
+        e.imixStruckPending = 0;
     }
 }

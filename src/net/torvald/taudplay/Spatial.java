@@ -196,7 +196,11 @@ final class Spatial {
 
     private static double mirrorPanByte(double az) { return JsMath.round(foldAzimuthToPan(az)); }
 
+    /** Whatever sets or slides either pan ends what a panbrello left behind:
+     *  Impulse Tracker's Y moves the pan that plays, and its pan commands write
+     *  that one and the set one together (IT_M_EFF.INC CommandY, InitCommandX2). */
     static void applyPanSet(Engine e, Voice v, double pan) {
+        v.panbrelloOffset = 0;
         v.channelPanSet = true;
         if (e.tsSurroundModel == SURROUND_STEREO) {
             v.channelPan = JsMath.toInt32(pan) & 0xff;
@@ -208,6 +212,7 @@ final class Spatial {
     }
 
     static void applyPanSlide(Engine e, Voice v, double delta) {
+        v.panbrelloOffset = 0;
         v.channelPanSet = true;
         if (e.tsSurroundModel == SURROUND_STEREO) {
             v.channelPan = delta < 0 ? (int) dmax(v.channelPan + delta, 0)
@@ -229,10 +234,12 @@ final class Spatial {
     }
 
     static void applyNotePanSet(Engine e, Voice v, double pan) {
+        v.panbrelloOffset = 0;
         v.notePan = boundNotePan(e, pan - AZ_FRONT);
     }
 
     static void applyNotePanSlide(Engine e, Voice v, double delta) {
+        v.panbrelloOffset = 0;
         v.notePan = boundNotePan(e, v.notePan + delta);
     }
 
@@ -246,19 +253,21 @@ final class Spatial {
     }
 
     static double voiceAzimuth(Voice v) {
-        if (v.hasPanEnv && v.panEnvOn) {
+        if (v.hasPanEnv) {
             return wrapAzimuth(v.panAzimuth + v.notePan + envPanRaw(v) - 128 + v.randomPanBias +
-                               v.panbrelloOffset);
+                               v.pitchPanBias + v.panbrelloOffset + v.ctlPan);
         }
-        return wrapAzimuth(v.panAzimuth + v.notePan + v.randomPanBias + v.panbrelloOffset);
+        return wrapAzimuth(v.panAzimuth + v.notePan + v.randomPanBias + v.pitchPanBias +
+                           v.panbrelloOffset + v.ctlPan);
     }
 
     static double voicePanByte(Voice v) {
         double pan;
-        if (v.hasPanEnv && v.panEnvOn) {
-            pan = v.channelPan + v.notePan + envPanRaw(v) - 128 + v.randomPanBias + v.panbrelloOffset;
+        if (v.hasPanEnv) {
+            pan = v.channelPan + v.notePan + envPanRaw(v) - 128 + v.randomPanBias + v.pitchPanBias +
+                  v.panbrelloOffset + v.ctlPan;
         } else {
-            pan = v.channelPan + v.notePan + v.randomPanBias + v.panbrelloOffset;
+            pan = v.channelPan + v.notePan + v.randomPanBias + v.pitchPanBias + v.panbrelloOffset + v.ctlPan;
         }
         return pan < 0 ? 0 : pan > 255 ? 255 : pan;
     }
@@ -270,9 +279,39 @@ final class Spatial {
         return !bg.fmOperator || bg.fmParent == e.voices[vi];
     }
 
+    /** Part of the note lane vi struck last: a layer or an operator, sounding,
+     *  out of sample, or left behind by a first layer that ran out (Tick). */
+    static boolean isNotePart(Engine e, Voice bg, int vi) {
+        return bg.partOfNote != 0 && bg.sourceChannel == vi && bg.partOfNote == e.voices[vi].noteSerial;
+    }
+
+    /** …and out of sample: it stays in the pool, silent, until the lane's next
+     *  note, for a Q to strike again. It counts towards no limit. */
+    static boolean isParked(Engine e, Voice bg) {
+        return !bg.active && bg.ranOut && bg.sourceChannel >= 0 && bg.sourceChannel < MAX_VOICES &&
+               isNotePart(e, bg, bg.sourceChannel);
+    }
+
     private static double displayWeight(Voice v) {
-        double env = v.hasVolEnv && v.volEnvOn ? v.envVolMix : 1.0;
+        if (v.fxKey) return 0.0;        /* an effector's key: its notes sound for it */
+        double env = v.hasVolEnv ? v.envVolMix : 1.0;
         return env * v.fadeoutMix * v.currentMixVolume * v.layerMixGain * ((255 - v.fader) / 255.0);
+    }
+
+    /** The voice that speaks for lane vi's loudness: its own, or, where that is
+     *  an effector's silent key, the loudest of the notes it plays — null when
+     *  none of them sounds. */
+    static Voice displayVoice(Engine e, int vi, Voice v) {
+        if (!v.fxKey) return v;
+        Voice loudest = null;
+        double most = 0.0;
+        for (int i = 0; i < e.bgCount; i++) {
+            Voice bg = e.bg[i];
+            if (!bg.active || !isSoundingChild(e, bg, vi)) continue;
+            double w = displayWeight(bg);
+            if (w > most) { most = w; loudest = bg; }
+        }
+        return loudest;
     }
 
     /** The stereo pan the meters show for lane `vi`: the mix-weighted mean of
@@ -282,7 +321,7 @@ final class Spatial {
         double w = displayWeight(v);
         sum += voicePanByte(v) * w;
         wsum += w;
-        if (v.metaForeground) {
+        if (v.metaForeground || v.fxKey) {
             for (int i = 0; i < e.bgCount; i++) {
                 Voice bg = e.bg[i];
                 if (bg.active && isSoundingChild(e, bg, vi)) {

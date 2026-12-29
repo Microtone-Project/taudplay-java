@@ -156,7 +156,7 @@ final class Fm {
             if (sub == 0) {
                 Filter.advanceFilterGlide(e, v);
                 v.envVolMix += v.envVolStep;
-                double effEnvVol = v.hasVolEnv && v.volEnvOn ? v.envVolMix : 1.0;
+                double effEnvVol = v.hasVolEnv ? v.envVolMix : 1.0;
                 Sampler.advanceVolumeRamp(e, v, e.volDiv);
                 g *= effEnvVol * Sampler.advanceFadeout(v) * v.activeAttenGain * (inst.instGlobalVolume / 255.0);
                 if (v.rampOutSamples > 0) {
