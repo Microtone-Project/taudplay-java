@@ -209,6 +209,12 @@ final class Inst {
             t.pitchEnd = u16(bytes, off + o + 3);
             t.volumeStart = u8(bytes, off + o + 5);
             t.volumeEnd = u8(bytes, off + o + 6);
+            if ((u8(bytes, off + o + 23) & PATCH_VOL8) != 0) {  /* whole volumes, 0…255, not steps of four */
+                t.vLo = t.volumeStart & 3;
+                t.volumeStart >>= 2;
+                t.vHi = 3 - (t.volumeEnd & 3);
+                t.volumeEnd >>= 2;
+            }
             t.samplePtr = u32(bytes, off + o + 7);
             t.sampleLength = u16(bytes, off + o + 11);
             t.playStart = u16(bytes, off + o + 13);
@@ -216,7 +222,7 @@ final class Inst {
             t.loopEnd = u16(bytes, off + o + 17);
             t.samplingRate = u16(bytes, off + o + 19);
             { int v = u16(bytes, off + o + 21); t.sampleDetune = v >= 0x8000 ? v - 0x10000 : v; }
-            t.loopMode = u8(bytes, off + o + 23);
+            t.loopMode = u8(bytes, off + o + 23) & ~PATCH_VOL8;
             t.defaultPan = u8(bytes, off + o + 24);
             t.defaultNoteVolume = u8(bytes, off + o + 25);
             t.vibratoSpeed = u8(bytes, off + o + 26);
@@ -234,7 +240,7 @@ final class Inst {
 
     static boolean patchContains(Patch p, double noteVal, int rowVolume) {
         return PitchExt.pitchInRange(noteVal, p.pitchStart, p.dLo, p.pitchEnd, p.dHi) &&
-            rowVolume >= p.volumeStart && rowVolume <= p.volumeEnd;
+            PitchExt.volInRange(rowVolume, p.volumeStart, p.vLo, p.volumeEnd, p.vHi);
     }
 
     /** A trigger's ALTERNATIVES (§9.11): the ordinary patches that contain it,
@@ -321,7 +327,7 @@ final class Inst {
         for (int i = 0; i < inst.meta.count; i++) {
             Meta.Layer l = inst.meta.layers[i];
             if (PitchExt.pitchInRange(noteVal, l.pitchStart, l.dLo, l.pitchEnd, l.dHi) &&
-                rowVolume >= l.volStart && rowVolume <= l.volEnd) out[n++] = l;
+                PitchExt.volInRange(rowVolume, l.volStart, l.vLo, l.volEnd, l.vHi)) out[n++] = l;
         }
         return n;
     }
@@ -552,6 +558,8 @@ final class Inst {
                 System.arraycopy(b, at + o + 2, m.rawPitch, n * 6, 6);
                 m.rawCount = n + 1;
                 int bo8 = b[at + o + 8] & 0xff, bo9 = b[at + o + 9] & 0xff;
+                m.rawVol[n * 2] = (byte) (bo8 & 0x3f);
+                m.rawVol[n * 2 + 1] = (byte) (bo9 & 0x3f);
                 int instIdx = (b[at + o] & 0xff) | (((bo8 >> 6) & 0x3) << 8);
                 int mixOctet = b[at + o + 1] & 0xff;
                 int detRaw = (b[at + o + 2] & 0xff) | ((b[at + o + 3] & 0xff) << 8);

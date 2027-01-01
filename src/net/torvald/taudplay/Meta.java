@@ -13,6 +13,7 @@ final class Meta {
         boolean fixedPitch;
         int srcIndex;               /* which entry of the record this is (some are dropped) */
         double dLo, dHi, dDetune;   /* the pitch extension, as a patch's (§9.18) */
+        int vLo, vHi;               /* …and the volume range's, from the same entry */
 
         /** The pitch this entry sounds for a trigger at noteVal — NOT confined
          *  to the sixteen octaves of a note value (pitch() splits it). */
@@ -34,10 +35,12 @@ final class Meta {
 
     int count;
     final Layer[] layers = new Layer[C.META_MAX_LAYERS];
-    /* Every entry the record has, usable or not — its count and the six pitch
-     * bytes of each (+2…+7): what an `IPit` guard is computed over. */
+    /* Every entry the record has, usable or not — its count, the six pitch
+     * bytes of each (+2…+7) and its volume range (+8, +9, the six bits of
+     * each): what an `IPit` guard is computed over. */
     int rawCount;
     final byte[] rawPitch = new byte[C.META_MAX_LAYERS * 6];
+    final byte[] rawVol = new byte[C.META_MAX_LAYERS * 2];
     int flags;              /* record byte 0 */
     int imixId;             /* record byte 255: the IMix block (§9.15) */
     boolean strict;

@@ -54,6 +54,8 @@ final class Control {
 
     private static final int HEADER = 8;
     private static final int ITEM = 16;
+    /** An item's byte 5: its volumes are whole ones, 0…255. */
+    private static final int ITEM_VOL8 = 0x01;
 
     /** A condition (a…b its range) or a route (a its curve), over a range of
      *  pitches and volumes. */
@@ -63,7 +65,7 @@ final class Control {
         int a, b, rest;
         int amount;             /* signed */
         int param, noteLo, noteHi;
-        int volLo, volHi;
+        int volLo, volHi, vLo, vHi;     /* as a patch's volume range */
     }
 
     /** One instrument's entry. */
@@ -112,6 +114,12 @@ final class Control {
                 it.noteHi = rd16(s, p + 12);
                 it.volLo = s[p + 14] & 0xff;
                 it.volHi = s[p + 15] & 0xff;
+                if ((s[p + 5] & ITEM_VOL8) != 0) {
+                    it.vLo = it.volLo & 3;
+                    it.volLo >>= 2;
+                    it.vHi = 3 - (it.volHi & 3);
+                    it.volHi >>= 2;
+                }
                 /* An item of a kind this engine does not know is passed over;
                  * a condition on a source it does not know never holds
                  * (value), and a route from one is no route. */
@@ -142,11 +150,12 @@ final class Control {
     }
 
     private static boolean inScope(Item it, double note, int vol) {
-        return note >= it.noteLo && note < it.noteHi + 1 && vol >= it.volLo && vol <= it.volHi;
+        return note >= it.noteLo && note < it.noteHi + 1 &&
+            PitchExt.volInRange(vol, it.volLo, it.vLo, it.volHi, it.vHi);
     }
 
     /** Does instrument instId, a layer or a release instrument, sound a note
-     *  of lane vi at this pitch and volume (0…63)? An instrument with a
+     *  of lane vi at this pitch and volume (0…255)? An instrument with a
      *  trigger never sounds with a note. */
     static boolean sounds(Engine e, int vi, int instId, double note, int vol, int relVel) {
         Mod m = e.instMod[instId & 0x3ff];

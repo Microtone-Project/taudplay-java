@@ -25,6 +25,20 @@ final class Row {
         return -1;
     }
 
+    /** This row's ditto (7 $xxyy) argument, the first slot's before the
+     *  second's, or 0. */
+    private static int dittoArg(Engine e, Cell row) {
+        if (row.effect == OP_7 && row.effectArg != 0) return row.effectArg;
+        if (e.tsWideCells && row.effect2 == OP_7) return row.effectArg2;
+        return 0;
+    }
+
+    /** Whether the row's note is where a glide goes: a G or L in either slot. */
+    private static boolean rowGlides(Engine e, Cell row) {
+        return row.effect == OP_G || row.effect == OP_L ||
+               (e.tsWideCells && (row.effect2 == OP_G || row.effect2 == OP_L));
+    }
+
     private static void scheduleDxnyAction(Engine e, Voice v, int sArg) {
         if (sArg < 0) return;
         int y = sArg & 0xf;
@@ -48,7 +62,7 @@ final class Row {
         if (inst.patchMode != Inst.PATCH_MODE_FIRST && v.active && v.instrumentId == instId &&
                 (cur = Inst.patchAt(inst, v.activePatchIndex)) != null && !cur.fallback &&
                 PitchExt.pitchInRange(v.struckNote, cur.pitchStart, cur.dLo, cur.pitchEnd, cur.dHi) &&
-                vol >= cur.volumeStart && vol <= cur.volumeEnd) {
+                PitchExt.volInRange(vol, cur.volumeStart, cur.vLo, cur.volumeEnd, cur.vHi)) {
             return cur;
         }
         return Inst.resolvePatch(inst, v.struckNote, vol);
@@ -218,7 +232,7 @@ final class Row {
     static boolean takeWaiting(Engine e, Voice v, double over) {
         Inst inst = e.instruments[v.takeInst];
         Patch patch = Inst.resolvePatch(inst, v.takeNote >= 0.0 ? v.takeNote : v.struckNote,
-                                        Trigger.narrowVolAxis(e, v.noteVolume));
+                                        Trigger.zoneVol(e, v.noteVolume));
         int wasRate = v.activeSamplingRate;
         double wasDetune = v.activeSampleDetune;
         if (over >= 0.0 && !goesRound(v, inst, patch)) return false;
@@ -246,7 +260,7 @@ final class Row {
      *  instrument without one, has no loop to wait for. `note`: the row's, or −1. */
     private static void waitForLoop(Engine e, Voice v, int instId, double note) {
         Inst inst = e.instruments[instId];
-        Patch patch = Inst.resolvePatch(inst, note >= 0.0 ? note : v.struckNote, Trigger.narrowVolAxis(e, v.noteVolume));
+        Patch patch = Inst.resolvePatch(inst, note >= 0.0 ? note : v.struckNote, Trigger.zoneVol(e, v.noteVolume));
         v.takeInst = instId;
         v.takeNote = note;
         v.invertWritePos = 0;
@@ -271,7 +285,7 @@ final class Row {
     private static void numberBesideSentinel(Engine e, Voice v, Inst inst) {
         if (inst.isMeta()) return;      /* it has no one volume */
         v.noteVolume = Trigger.rowVolumeFromDefault(inst,
-            Inst.resolvePatch(inst, v.struckNote, Trigger.narrowVolAxis(e, v.noteVolume)), e.volMax);
+            Inst.resolvePatch(inst, v.struckNote, Trigger.zoneVol(e, v.noteVolume)), e.volMax);
         v.rowVolume = v.noteVolume;
         if (inst.lyric != null) v.lyricPos = 0;     /* every number starts the lyrics over */
     }
@@ -297,20 +311,24 @@ final class Row {
         if (e.fx != null) e.fx.cell(e, vi, row, again);
 
         /* ── Note ── */
-        boolean toneG = row.effect == OP_G || row.effect == OP_L;
+        boolean toneG = rowGlides(e, row);
         double note = row.noteValue();
         /* The number is the lane's from here on, a metainstrument's too, which
          * changes nothing of a note it does not strike. */
         if (!again && row.instrment != 0) voice.laneInst = row.instrment;
 
         /* A pattern delay's repetition re-runs the row's tick-0 events but
-         * strikes nothing (spec §2.1 step 1): no note, sentinel, interrupt or
+         * strikes nothing (spec §2.1 step 1; Impulse Tracker runs a repeat's
+         * effects alone, IT_MUSIC.ASM UpdateEffectData, and FT2 reads notes only
+         * when its delay counter is 0): no note, sentinel, interrupt or
          * instrument byte acts again. A row under a note delay is the exception
          * — S $Dx plays its cell on every repetition — and so is the row's
          * S $D0ny action, a tick event. */
         if (again) {
             scheduleDxnyAction(e, voice, sArg);
         } else if (note == 0x0000) {
+            /* (The first slot's alone: a compiler puts a slide beside a lone
+             * number in the second, where it bends the note and strikes nothing.) */
             boolean pitchFx = row.effect == OP_E || row.effect == OP_F || row.effect == OP_G;
             if (waits) {
                 waitForLoop(e, voice, row.instrment, -1.0);
@@ -322,7 +340,7 @@ final class Row {
             } else if (row.instrment != 0 && !e.instruments[row.instrment].isMeta()) {
                 int wasRate = voice.activeSamplingRate;
                 double wasDetune = voice.activeSampleDetune;
-                Patch newPatch = rebindPatch(e, voice, row.instrment, Trigger.narrowVolAxis(e, voice.noteVolume));
+                Patch newPatch = rebindPatch(e, voice, row.instrment, Trigger.zoneVol(e, voice.noteVolume));
                 voice.instrumentId = row.instrment;
                 voice.takeInst = 0;
                 voice.layerInst = 0;    /* no longer a layer's note (§12.4 Routing) */
@@ -366,7 +384,7 @@ final class Row {
                     int wasRate = voice.activeSamplingRate;
                     double wasDetune = voice.activeSampleDetune;
                     Inst newInst = e.instruments[row.instrment];
-                    int vol = Trigger.narrowVolAxis(e, voice.noteVolume);
+                    int vol = Trigger.zoneVol(e, voice.noteVolume);
                     Patch newPatch = take ? Inst.resolvePatch(newInst, note, vol)
                                           : rebindPatch(e, voice, row.instrment, vol);
                     voice.instrumentId = row.instrment;
@@ -450,6 +468,63 @@ final class Row {
         beginCell(e, vi, e.voices[vi].delayedCell, false);
     }
 
+    /** Row `n` says `7 $xxyy` (`arg`; 0 is none): the $xx rows before it, $yy
+     *  times over from here on. One with nothing to repeat leaves the last one
+     *  standing. */
+    private static void armDitto(Voice voice, int arg, int n, int patLen) {
+        int length = (arg >> 8) & 0xff, repeats = arg & 0xff;
+        if (length == 0 || repeats == 0 || length > n) return;
+        voice.dittoSourceStart = n - length;
+        voice.dittoLength = length;
+        voice.dittoEndRow = imin(n + length * repeats - 1, patLen - 1);
+        voice.dittoActive = true;
+    }
+
+    /** What a row under a ditto plays: its own cell `raw`, each field it leaves
+     *  empty taken from the row it repeats, `src`. The two effect slots are a
+     *  field each, a `7` in either as good as none. A `:` belongs to the command
+     *  beside it: the source's come as a pair, and only where the row has no
+     *  effect of its own. */
+    private static Cell dittoCell(Engine e, Cell raw, Cell src) {
+        boolean wide = e.tsWideCells;
+        boolean volIsSet = !(raw.volumeEff == 3 && raw.volume == 0);
+        boolean panIsSet = wide ? !(raw.panEff == 3 && raw.azimuth == 0 && raw.elevation == 0)
+                                : !(raw.panEff == 3 && raw.pan == 0);
+        /* A slot is written where any of it is: `0 $xxxx` is a command that does
+         * nothing, and says so in the place of the source's. */
+        boolean own1 = (raw.effect != 0 || raw.effectArg != 0) && !(raw.effect == OP_7 && raw.effectArg != 0);
+        boolean own2 = wide && (raw.effect2 != 0 || raw.effectArg2 != 0) && !(raw.effect2 == OP_7 && raw.effectArg2 != 0);
+        boolean paired = wide && (src.effect == OP_COLON || src.effect2 == OP_COLON);
+        boolean lends = !(paired && (own1 || own2));
+        /* The note travels whole: its word and its sixteenths. */
+        Cell note = raw.note != 0 ? raw : src;
+        Cell vol = volIsSet ? raw : src, pan = panIsSet ? raw : src;
+
+        Cell out = new Cell();
+        out.copyFrom(raw);
+        out.note = note.note;
+        out.noteFine = note.noteFine;
+        out.noteFrac = note.noteFrac;
+        out.instrment = raw.instrment != 0 ? raw.instrment : src.instrment;
+        out.volume = vol.volume;
+        out.volumeEff = vol.volumeEff;
+        out.pan = pan.pan;
+        out.panEff = pan.panEff;
+        out.azimuth = pan.azimuth;
+        out.elevation = pan.elevation;
+        if (!own1) {
+            boolean from = lends && src.effect != OP_7;
+            out.effect = from ? src.effect : 0;
+            out.effectArg = from ? src.effectArg : 0;
+        }
+        if (!own2) {
+            boolean from = wide && lends && src.effect2 != OP_7;
+            out.effect2 = from ? src.effect2 : 0;
+            out.effectArg2 = from ? src.effectArg2 : 0;
+        }
+        return out;
+    }
+
     static void applyTrackerRow(Engine e) {
         Cell.Cue cue = e.cueAt(e.cuePos);
         int channels = e.channelCount();
@@ -468,52 +543,12 @@ final class Row {
 
             /* ── Pattern Ditto (effect 7) row-time expansion ── */
             int n = e.rowIndex;
-            boolean isArmer = rawRow.effect == OP_7 && rawRow.effectArg != 0;
-            if (isArmer) {
-                int length = (rawRow.effectArg >> 8) & 0xff;
-                int repeats = rawRow.effectArg & 0xff;
-                if (length > 0 && repeats > 0 && length <= n) {
-                    int patLen = cueRowLimit(cue);
-                    voice.dittoSourceStart = n - length;
-                    voice.dittoLength = length;
-                    voice.dittoEndRow = imin(n + length * repeats - 1, patLen - 1);
-                    voice.dittoActive = true;
-                }
-            }
+            armDitto(voice, dittoArg(e, rawRow), n, cueRowLimit(cue));
 
             int dittoArmRow = voice.dittoSourceStart + voice.dittoLength;
             if (voice.dittoActive && n >= dittoArmRow && n <= voice.dittoEndRow) {
                 int rel = (n - voice.dittoSourceStart) % voice.dittoLength;
-                Cell src = rows[voice.dittoSourceStart + rel];
-                boolean volIsSet = !(rawRow.volumeEff == 3 && rawRow.volume == 0);
-                boolean panIsSet = e.tsWideCells
-                    ? !(rawRow.panEff == 3 && rawRow.azimuth == 0 && rawRow.elevation == 0)
-                    : !(rawRow.panEff == 3 && rawRow.pan == 0);
-                int destOp = isArmer ? 0 : rawRow.effect;
-                int destArg = isArmer ? 0 : rawRow.effectArg;
-                int effOp, effArg;
-                if (destOp != 0) { effOp = destOp; effArg = destArg; }
-                else if (src.effect != OP_7) { effOp = src.effect; effArg = src.effectArg; }
-                else { effOp = 0; effArg = 0; }
-
-                Cell dittoRow = new Cell();
-                /* The note travels whole: its word and its sixteenths. */
-                dittoRow.note = rawRow.note != 0 ? rawRow.note : src.note;
-                dittoRow.noteFine = rawRow.note != 0 ? rawRow.noteFine : src.noteFine;
-                dittoRow.noteFrac = rawRow.note != 0 ? rawRow.noteFrac : src.noteFrac;
-                dittoRow.instrment = rawRow.instrment != 0 ? rawRow.instrment : src.instrment;
-                dittoRow.volume = volIsSet ? rawRow.volume : src.volume;
-                dittoRow.volumeEff = volIsSet ? rawRow.volumeEff : src.volumeEff;
-                dittoRow.pan = panIsSet ? rawRow.pan : src.pan;
-                dittoRow.panEff = panIsSet ? rawRow.panEff : src.panEff;
-                dittoRow.azimuth = panIsSet ? rawRow.azimuth : src.azimuth;
-                dittoRow.elevation = panIsSet ? rawRow.elevation : src.elevation;
-                dittoRow.effect = effOp;
-                dittoRow.effectArg = effArg;
-                boolean dittoUsedSrc = destOp == 0 && effOp != 0;
-                dittoRow.effect2 = dittoUsedSrc ? src.effect2 : rawRow.effect2;
-                dittoRow.effectArg2 = dittoUsedSrc ? src.effectArg2 : rawRow.effectArg2;
-                row = dittoRow;
+                row = dittoCell(e, rawRow, rows[voice.dittoSourceStart + rel]);
             } else {
                 row = rawRow;
             }
@@ -607,18 +642,7 @@ final class Row {
             int patNum = cue.raw[vi] & 0x7fff;
             if (patNum == PATTERN_EMPTY) continue;
             Cell[] rows = e.patternRead(iclamp(patNum, 0, NUM_PATTERNS - 1));
-            for (int n = 0; n < limit; n++) {
-                Cell rawRow = rows[n];
-                if (rawRow.effect != OP_7 || rawRow.effectArg == 0) continue;
-                int length = (rawRow.effectArg >> 8) & 0xff;
-                int repeats = rawRow.effectArg & 0xff;
-                if (length > 0 && repeats > 0 && length <= n) {
-                    voice.dittoSourceStart = n - length;
-                    voice.dittoLength = length;
-                    voice.dittoEndRow = imin(n + length * repeats - 1, patLen - 1);
-                    voice.dittoActive = true;
-                }
-            }
+            for (int n = 0; n < limit; n++) armDitto(voice, dittoArg(e, rows[n]), n, patLen);
         }
     }
 

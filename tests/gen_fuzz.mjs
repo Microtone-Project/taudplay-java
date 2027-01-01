@@ -14,7 +14,9 @@
 // filters and layers with chains of their own, with FUZZ_NUMBERS=1 notes
 // without an instrument number and numbers without a note, with FUZZ_STEPS=1 quick
 // portamentos and arpeggios that go down, with FUZZ_FX=1 the project's own
-// effect commands (PEfc), with FUZZ_POOL=1 a sample pool of 16 or 32 MiB.
+// effect commands (PEfc), with FUZZ_VOLS=1 volume ranges of single volumes, with
+// FUZZ_DITTO=1 dittos and glides in either effect slot, with FUZZ_POOL=1 a
+// sample pool of 16 or 32 MiB.
 //
 //   node tests/gen_fuzz.mjs <microtone-taudplay> SEED OUT.taud
 //
@@ -391,6 +393,41 @@ for (let idx = 34; idx < 36; idx++) {
     [{ inst: pick(sampleInsts), mix: 160, detune: 0, ps: 0, pe: 0xffff, vs: 0, ve: 63, fixed: false }], null, false);
 }
 
+// ── volume ranges ──
+// FUZZ_VOLS=1: volume ranges of single volumes, for everything that has one: the
+// patches (byte 23 bit 7), the layers and operators (IPit's volume group) and,
+// with FUZZ_CTL=1, the IMod items (byte 5 bit 0). They meet at three volumes of
+// the song's, and most notes are at one of those or the one beside it; a fifth
+// have none, and are at their instrument's, which is such a volume too. Now and
+// then a table's first entry is one the engine drops. Pair it with FUZZ_ZONES,
+// FUZZ_CTL, FUZZ_FX or FUZZ_INSTS=layered|fm. From the overlay knobs' stream.
+const denseVols = process.env.FUZZ_VOLS === "1";
+const spread = (v) => Math.floor((v * 255 + 31) / 63);      // a legacy cell's volume among 0…255
+const VOL_CUTS = !denseVols ? [] : wide ? [cri(1, 90), cri(91, 180), cri(181, 254)] : [cri(1, 20), cri(21, 42), cri(43, 62)];
+const volRange = () => {
+  const c = wide ? cpick(VOL_CUTS) : spread(cpick(VOL_CUTS)), a = cri(0, 255);
+  return cpick([[0, 255], [0, c], [0, c - 1], [c, 255], [c + 1, 255], [c, 255], [c, c], [c, c - 1], [a, cri(a, 255)]]);
+};
+const tableVols = new Map();    // a table's byte for each of its entries, for its IPit entry
+if (denseVols) for (const idx of [30, 31, 32, 33, 40, 41, 42, 43]) {
+  const b = rec(idx), bytes = [];
+  for (let k = 0; k < b[1]; k++) {
+    const o = 4 + k * 10, [lo, hi] = idx >= 40 && k === 0 && cchance(0.7) ? [0, 255] : volRange();
+    b[o + 8] = (b[o + 8] & 0xc0) | (lo >> 2);
+    b[o + 9] = (b[o + 9] & 0xc0) | (hi >> 2);
+    bytes.push((lo & 3) | ((3 - (hi & 3)) << 2) | (cchance(0.1) ? cri(0, 15) << 4 : 0));
+  }
+  if (idx < 40 && b[1] > 1 && cchance(0.3)) { b[4] = 0; b[12] &= 0x3f; }
+  tableVols.set(idx, bytes);
+}
+if (denseVols) for (const idx of sampleInsts) {
+  const b = rec(idx), c = cpick(VOL_CUTS);
+  if (cchance(0.7)) b[196] = Math.max(1, (wide ? c : spread(c)) + cri(-1, 1));
+  // Half check for a duplicate by the sample (type 2), which they look up at the
+  // loudest volume, and leave their notes ringing for it to find.
+  if (cchance(0.5)) { b[195] = (b[195] & 0xcc) | 0x02; b[186] = (b[186] & ~3) | cpick([0, 2, 3]); }
+}
+
 // ── Ixmp patches ──
 function patchRecord(p) {
   const bytes = [];
@@ -404,7 +441,7 @@ function patchRecord(p) {
   const b32 = (v) => { b16(v & 0xffff); b16(v >>> 16); };
   b8(ver); b16(p.ps); b16(p.pe); b8(p.vs); b8(p.ve);
   b32(p.ptr); b16(p.len); b16(p.play); b16(p.ls); b16(p.le); b16(p.rate); b16(p.detune & 0xffff);
-  b8(p.loop); b8(p.pan); b8(p.dnv); b8(p.vs1); b8(p.vs2); b8(p.vd); b8(p.vr); b8(p.vw);
+  b8(p.loop | (p.wholeVols ? 0x80 : 0)); b8(p.pan); b8(p.dnv); b8(p.vs1); b8(p.vs2); b8(p.vd); b8(p.vr); b8(p.vw);
   if (p.extra) { b32(p.sf ? 1 : 0); b32(0); b16(p.fade); b16(p.cut); b16(p.res); b8(p.atten); }
   if (p.vol) { b16(envWord({ loop: true, start: 1, end: 3 })); b16(0); for (let k = 0; k < 25; k++) { b8(ri(0, 63)); b8(k < 5 ? ri(1, 60) : 0); } }
   if (p.chan) { b8((1 << 4) | p.chanMode); b8(0); b8(0); b8(0); b32(p.ptr2); }
@@ -417,8 +454,8 @@ function patchRecord(p) {
 const denseZones = process.env.FUZZ_ZONES === "1";
 const ixmp = [];
 for (const idx of [...sampleInsts.slice(0, 10), oplInsts[0], psgInsts[0], formantInsts[0]]) {
-  if (!denseZones && !chance(0.6)) continue;
-  const n = denseZones ? ri(2, 5) : ri(1, 3);
+  if (!denseZones && !denseVols && !chance(0.6)) continue;
+  const n = denseZones || denseVols ? ri(2, 5) : ri(1, 3);
   const bytes = [];
   const pitch = [];   // each patch's three pitch words, for an IPit guard
   const smp = [];     // …and its sample fields, for an ILup one
@@ -439,6 +476,10 @@ for (const idx of [...sampleInsts.slice(0, 10), oplInsts[0], psgInsts[0], forman
       pr.ps = pick([0, 0, 0x3000, 0x4800]);
       [pr.vs, pr.ve] = pick([[0, 63], [0, 63], [0, 31], [20, 63]]);
       pr.fb = chance(0.25);
+    }
+    if (denseVols) {
+      if (!denseZones) pr.ps = cpick([0, 0, 0x3000, 0x4800]);
+      if (cchance(0.85)) { [pr.vs, pr.ve] = volRange(); pr.wholeVols = true; }
     }
     bytes.push(...patchRecord(pr));
     pitch.push([pr.ps, pr.pe, pr.detune & 0xffff]);
@@ -739,6 +780,75 @@ function overlayEffectors(p) {
   }
   return p;
 }
+// FUZZ_DITTO=1: what either effect slot can hold (a legacy cell has the one). Half
+// the rows start a ditto (7 $xxyy), in either slot or both: one to four rows with
+// most of their fields written, and as many rows as it repeats them over, which
+// leave most fields empty and write some of their own, a command in either slot, a
+// `:` beside one, an argument without a command, and a 7 that repeats nothing. Of
+// the commands a third are glides (G, L), in the second slot as often as in the
+// first, and some are a note delay. Laid over the song from the stream FUZZ_CTL uses.
+const denseDitto = process.env.FUZZ_DITTO === "1";
+function overlayDittos(p) {
+  const command = () => cpick([
+    [0x10, cri(0, 0x400)], [0x15, cri(0, 255) << 8], [0x10, cri(0, 0x400)], [0x15, cri(0, 255) << 8],
+    [0x0d, cri(0, 255) << 8], [0x0e, cri(1, 0x200)], [0x0f, 0xf000 | cri(1, 0x200)], [0x11, cri(0, 0xffff)],
+    [0x13, cri(0, 0xffff)], [0x1c, 0xd000 | (cri(0, 3) << 8) | (cri(0, 3) << 4) | cri(0, 3)], [0x01, cri(3, 8) << 8],
+    [0xa1, cri(0, 127) << 8], [0xaf, (cri(0, 8) << 8) | cri(0, 8)], [0x1a, cri(1, 255) << 8],
+    [0x00, cri(1, 0xffff)], [0x07, cpick([0, 0x0100, 0x0002, 0xff02, 0x0101])]]);
+  const fill = (r, own) => {
+    const o = r * cellBytes, slot = (at, [op, arg]) => { p[o + at] = op; w16(p, o + at + 1, arg); };
+    w16(p, o, cchance(own * 0.8) ? cri(0x3000, 0x6800) : cchance(0.05) ? cri(1, 4) : 0);
+    p[o + 2] = cchance(own * 0.8) ? (process.env.FUZZ_INSTS ? cpick(instChoices) : cpick([...sampleInsts.slice(0, 10), cri(30, 33), cri(40, 42)])) : 0;
+    const vol = cchance(own), pan = cchance(own);
+    p[o + 3] = vol ? (wide ? cri(0, 255) : cri(0, 63)) : wide ? 0 : 0xc0;
+    if (wide) { p[o + 4] = p[o + 9] = pan ? cri(0, 255) : 0; p[o + 8] = (vol ? 0 : 0x30) | (pan ? 0 : 3); p[o + 13] = cri(0, 15) << 4; }
+    else p[o + 4] = pan ? cri(0, 63) : 0xc0;
+    slot(5, cchance(own) ? command() : [0, 0]);
+    if (!wide) return;
+    slot(10, cchance(own) ? command() : [0, 0]);
+    if (!cchance(own * 0.6)) return;
+    const first = cchance(0.5);     // a `:` and what it belongs to
+    slot(first ? 5 : 10, [0xba, cri(0, 0xffff)]);
+    slot(first ? 10 : 5, cpick([[0x13, cri(0, 0xffff)], [0xaf, (cri(0, 8) << 8) | cri(0, 8)], command()]));
+  };
+  for (let r = 0; r + 17 < ROWS; r++) {
+    if (!cchance(0.5)) continue;
+    const length = cri(1, 4), times = cri(1, 3), at = r + length;
+    for (let k = 0; k < length; k++) fill(r + k, 0.75);
+    for (let k = 0; k < length * times; k++) fill(at + k, 0.25);
+    const arm = (slot) => { p[at * cellBytes + slot] = 0x07; w16(p, at * cellBytes + slot + 1, (length << 8) | times); };
+    const which = wide ? cri(0, 4) : 0;
+    if (which < 2 || which === 4) arm(5);
+    if (which >= 2) arm(10);
+    if (which === 4) p[at * cellBytes + 11] = 1;     // both: the first slot's counts
+    r = at + length * times - 1 - (cchance(0.3) ? 1 : 0);
+  }
+  return p;
+}
+// …and FUZZ_VOLS=1's volumes (above), on the instruments that have ranges. One
+// row in six starts a phrase: a note, its volume moved over another edge, its
+// instrument named again alone, and the note struck once more.
+function overlayVolumes(p) {
+  const volume = (o, v) => { if (wide) { p[o + 3] = v ?? 0; p[o + 8] = (p[o + 8] & ~0x30) | (v === null ? 0x30 : 0); } else p[o + 3] = v ?? 0xc0; };
+  const near = () => Math.max(0, cpick(VOL_CUTS) + cri(-1, 1));
+  for (let r = 0; r < ROWS; r++) {
+    if (r + 3 < ROWS && cchance(0.16)) {
+      const inst = process.env.FUZZ_INSTS ? cpick(instChoices) : cri(1, 10), note = cri(0x3000, 0x6800);
+      [[note, inst, near()], [0, 0, near()], [0, inst, null], [note, inst, cchance(0.5) ? near() : null]].forEach(([n, i, v], k) => {
+        const o = (r + k) * cellBytes;
+        w16(p, o, n); p[o + 2] = i; volume(o, v);
+        if (k > 0 && p[o + 5] !== 0 && cchance(0.7)) { p[o + 5] = 0; w16(p, o + 6, 0); }
+      });
+      r += 3;
+      continue;
+    }
+    const o = r * cellBytes, struck = (p[o] | p[o + 1] | p[o + 2]) !== 0;
+    if (p[o + 2] !== 0 && !process.env.FUZZ_INSTS && cchance(0.7)) p[o + 2] = cpick([cri(1, 10), cri(1, 10), cri(30, 33), cri(40, 43)]);
+    if (!cchance(struck ? 0.85 : 0.1)) continue;
+    volume(o, cchance(0.2) ? null : near());
+  }
+  return p;
+}
 // FUZZ_LOOPS=1: a tenth more of the rows are key-offs, and the sample
 // instruments and their patches — most of them stereo — get loop lists (ILup,
 // below).
@@ -996,7 +1106,9 @@ for (let s = 0; s < nSongs; s++) {
     if (denseLoops) for (let r = 0; r < ROWS; r++) if (cchance(0.12)) { w16(p, r * cellBytes, 1); p[r * cellBytes + 2] = 0; }
     if (denseNumbers) p = overlayNumbers(p);
     if (denseSteps) p = overlaySteps(p, tone);
+    if (denseDitto) p = overlayDittos(p);
     if (denseFx) p = overlayEffectors(p);
+    if (denseVols) p = overlayVolumes(p);
     pats.push(denseEnvPos ? overlayEnvPositions(p) : p);
   }
   const nCues = ri(3, 6);
@@ -1216,7 +1328,7 @@ if (process.env.FUZZ_LYRIC !== "0" && chance(process.env.FUZZ_LYRIC ? 1 : 0.6)) 
 // not fit the instrument (both ignored whole), a later entry for an
 // instrument replaces the earlier, and a reserved flag or a cut-off group
 // ends the read.
-if (process.env.FUZZ_IPIT !== "0" && chance(process.env.FUZZ_IPIT ? 1 : 0.5)) {
+if (process.env.FUZZ_IPIT !== "0" && chance(process.env.FUZZ_IPIT || denseVols ? 1 : 0.5)) {
   const crc16 = (crc, bytes) => {
     for (const x of bytes) {
       crc ^= x << 8;
@@ -1240,7 +1352,7 @@ if (process.env.FUZZ_IPIT !== "0" && chance(process.env.FUZZ_IPIT ? 1 : 0.5)) {
   const targets = [];
   for (const idx of sampleInsts.slice(0, 12)) if (chance(0.6)) targets.push(idx);
   for (const idx of [...oplInsts, ...formantInsts]) if (chance(0.5)) targets.push(idx);
-  for (const idx of [30, 31, 32, 33, 40, 41, 42, 43]) if (chance(0.6)) targets.push(idx);
+  for (const idx of [30, 31, 32, 33, 40, 41, 42, 43]) if (chance(0.6) || denseVols) targets.push(idx);
   for (const idx of targets) {
     const b = rec(idx);
     const isTable = (idx >= 30 && idx < 34) || (idx >= 40 && idx < 44);
@@ -1252,14 +1364,24 @@ if (process.env.FUZZ_IPIT !== "0" && chance(process.env.FUZZ_IPIT ? 1 : 0.5)) {
       let n = b[1];
       if (idx >= 40) n = Math.min(n, 16);
       n = Math.min(n, Math.floor((256 - 4) / 10));
-      const raw = [];
-      for (let k = 0; k < n; k++) raw.push(...b.subarray(4 + k * 10 + 2, 4 + k * 10 + 8));
-      crc = crc16(crc, raw);
-      flags |= 0x08;
-      const tn = chance(0.05) ? n + 1 : n;   // a count that does not fit: ignored
-      const g = [tn];
-      for (let k = 0; k < tn; k++) g.push(delta(), delta(), delta());
-      groups.push(g);
+      if (!denseVols || cchance(0.7)) {
+        const raw = [];
+        for (let k = 0; k < n; k++) raw.push(...b.subarray(4 + k * 10 + 2, 4 + k * 10 + 8));
+        crc = crc16(crc, raw);
+        flags |= 0x08;
+        const tn = chance(0.05) ? n + 1 : n;   // a count that does not fit: ignored
+        const g = [tn];
+        for (let k = 0; k < tn; k++) g.push(delta(), delta(), delta());
+        groups.push(g);
+      }
+      // The volume ranges' last bits, a group of their own.
+      if (denseVols && cchance(0.9)) {
+        const raw = [], vn = cchance(0.1) ? n + 1 : n;     // one more, guarded as the engine would read it
+        for (let k = 0; k < n; k++) raw.push(b[4 + k * 10 + 8] & 0x3f, b[4 + k * 10 + 9] & 0x3f);
+        crc = crc16(crc, vn > n ? [...raw, 0, 0] : raw);
+        flags |= 0x20;
+        groups.push([vn, ...Array.from({ length: vn }, (_, k) => tableVols.get(idx)[k] ?? 0)]);
+      }
     } else {
       const kindWord = oplInsts.includes(idx) ? word(b, 197 + 4) : formantInsts.includes(idx) ? word(b, 197 + 7) : 0;
       if (!ixmp.some((e) => e.inst === idx) || chance(0.6)) {
@@ -1283,8 +1405,18 @@ if (process.env.FUZZ_IPIT !== "0" && chance(process.env.FUZZ_IPIT ? 1 : 0.5)) {
     bytes.push(...entry(idx, flags, crc, groups));
   }
   if (chance(0.15) && bytes.length) bytes.push(...entry(pick(sampleInsts), 0x04, 0, [[1, 2, 3]]));   // replaces, guard wrong
-  if (chance(0.08)) bytes.push(...entry(pick(sampleInsts), 0x24, 0, [[0, 0, 0]]));   // reserved flag: the read ends
+  if (chance(0.08)) bytes.push(...entry(pick(sampleInsts), 0x44, 0, [[0, 0, 0]]));   // reserved flag: the read ends
   if (chance(0.08)) bytes.push(...entry(pick(sampleInsts), 0x10, 0, [[5, 0, 1, 2]]));   // a group cut off
+  // A volume group on an instrument that is no table; then, one or the other, a
+  // reserved flag and a volume group cut off. Both end the read: the entry after
+  // them, right in itself and fifteen sixteenths up, must not be taken.
+  if (denseVols) {
+    if (cchance(0.2)) bytes.push(...entry(cri(1, 10), 0x20, crc16(0xffff, [0, 63]), [[1, 5]]));
+    const idx = cri(1, 10), b = rec(idx);
+    const after = entry(idx, 0x04, crc16(0xffff, [...le(word(b, 184)), ...le(word(b, 178)), 0, 0]), [[0x0f, 0, 0]]);
+    if (cchance(0.3)) bytes.push(...entry(30, 0x40, 0, []), ...after);
+    else if (cchance(0.4)) bytes.push(...entry(30, 0x20, 0, [[200]]), ...after);
+  }
   sec("IPit", Uint8Array.from(bytes));
 }
 
@@ -1313,10 +1445,12 @@ if (denseCtl) {
     const src = cchance(0.03) ? cri(6, 100) : cchance(0.35) ? 4 : cri(0, 5);
     const lo = cpick([0, 0, 1, 64, cri(0, 127)]);
     const nLo = cchance(0.6) ? 0 : cri(0x3000, 0x6000), vLo = cchance(0.7) ? 0 : cri(0, 40);
+    const vols = denseVols && cchance(0.7) ? volRange() : null;    // whole volumes: byte 5 bit 0
     return [kind, src | (trigger ? 0x80 : 0), cond ? lo : cri(0, 15), cond ? cpick([127, cri(lo, 127), 63 < lo ? 127 : 63]) : 0,
-      cpick([0, 0, 0, 64, 127, cri(0, 127)]), 0, ...le(cond ? 0 : amount(kind)),
+      cpick([0, 0, 0, 64, 127, cri(0, 127)]), vols ? 1 : 0, ...le(cond ? 0 : amount(kind)),
       ...le(kind === 2 ? cpick([0, cri(1, 4000)]) : trigger ? cpick([0, cri(0x3000, 0x7000)]) : 0),
-      ...le(nLo), ...le(nLo === 0 && cchance(0.8) ? 0xffff : cri(nLo, 0x7000)), vLo, cchance(0.7) ? 63 : cri(vLo, 63)];
+      ...le(nLo), ...le(nLo === 0 && cchance(0.8) ? 0xffff : cri(nLo, 0x7000)),
+      ...(vols ?? [vLo, cchance(0.7) ? 63 : cri(vLo, 63)])];
   };
   const entry = (id, n, guard, version = 0) => [...le(id), ...le(guard), version, 0, ...le(n), ...Array.from({ length: n }, item).flat()];
   const bytes = [];

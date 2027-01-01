@@ -10,6 +10,7 @@
 JAVAC   ?= javac
 JAR     ?= jar
 JAVA    ?= java
+JAVAP   ?= javap
 RELEASE ?= 17
 
 SRCS := $(wildcard src/net/torvald/taudplay/*.java)
@@ -46,6 +47,8 @@ tests: build/tests/.stamp
 
 check: all tests
 	mkdir -p tests/out
+	@# the block size must not be copied into the jars built on this one (TaudPlayer.CHUNK)
+	$(JAVAP) -constants -cp build/classes net.torvald.taudplay.TaudPlayer | grep -q 'int CHUNK;'
 	$(NODE) $(NODE_POW) tests/jsmath_ref.mjs 200000 > tests/out/jsmath.bin && \
 	    $(JAVA) -cp build/classes:build/tests net.torvald.taudplay.JsMathCheck tests/out/jsmath.bin
 	$(NODE) tests/wav_ref.mjs $(JS) tests/out/wav && \
@@ -96,6 +99,15 @@ check: all tests
 	FUZZ_FX=1 FUZZ_INSTS=fm JS=$(JS) sh tests/fuzz.sh 1 4 8
 	FUZZ_FX=1 FUZZ_INSTS=formant FUZZ_LYRIC=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
 	FUZZ_FX=1 FUZZ_CTL=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_VOLS=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_VOLS=1 FUZZ_ZONES=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_VOLS=1 FUZZ_CTL=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_VOLS=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_VOLS=1 FUZZ_RELEASE=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_VOLS=1 FUZZ_FX=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_VOLS=1 FUZZ_NUMBERS=1 FUZZ_ZONES=1 FUZZ_PLUMB=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_DITTO=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_DITTO=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 4 8
 	FUZZ_POOL=1 JS=$(JS) sh tests/fuzz.sh 1 2 8
 
 clean:

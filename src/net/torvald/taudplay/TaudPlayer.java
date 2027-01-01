@@ -26,17 +26,25 @@ package net.torvald.taudplay;
 
 public final class TaudPlayer {
     /** The library's version. */
-    public static final String VERSION = "6.0.0";
+    public static final String VERSION = "6.0.3";
     /** Frames per rendered block. Tick and row timing are per SAMPLE, so this
      *  is pure batching granularity and never changes what a song sounds like. */
-    public static final int CHUNK = C.TAUD_CHUNK;
+    public static final int CHUNK;
     /** The engine's reference output rate; a render at this rate is bit for
      *  bit what the JavaScript library renders. */
     public static final int DEFAULT_RATE = C.TAUD_DEFAULT_RATE;
     /** Lanes a song can have (32 or 64). */
-    public static final int MAX_VOICES = C.MAX_VOICES;
+    public static final int MAX_VOICES;
     /** Interrupts a song can fire. */
-    public static final int NUM_INTERRUPTS = C.NUM_INTERRUPTS;
+    public static final int NUM_INTERRUPTS;
+    /* Set here, never where they are declared: javac copies a constant declared
+     * with its value into every class compiled against it, and a library built
+     * on one version would keep that version's block size beside another's. */
+    static {
+        CHUNK = C.TAUD_CHUNK;
+        MAX_VOICES = C.MAX_VOICES;
+        NUM_INTERRUPTS = C.NUM_INTERRUPTS;
+    }
 
     /* ── the fader bank (faders.js) ── */
 

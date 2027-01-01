@@ -14,6 +14,9 @@ final class Patch {
      * entry adds to the three 16-bit pitch fields, in 4096-TET units; 0
      * without one. dHi is added to the EXCLUSIVE end of the range, pitchEnd + 1. */
     double dLo, dHi, dDetune;
+    /* The volume range below its six bits, as PitchExt.volInRange reads it: 0
+     * is the whole of the step the field names (§9.11, the record's `W` flag). */
+    int vLo, vHi;
     long samplePtr;
     int sampleLength, playStart, loopStart, loopEnd, samplingRate, sampleDetune;
     int loopMode, defaultPan = 0xff, defaultNoteVolume;

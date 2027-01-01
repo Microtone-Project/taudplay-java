@@ -273,7 +273,7 @@ final class Trigger {
         return o.instIdx >= 1 && o.instIdx <= 1023 &&
             !e.instruments[o.instIdx].isMeta() && !e.instruments[o.instIdx].isHighMeta() &&
             PitchExt.pitchInRange(noteVal, o.pitchStart, o.dLo, o.pitchEnd, o.dHi) &&
-            seedVol >= o.volStart && seedVol <= o.volEnd;
+            PitchExt.volInRange(seedVol, o.volStart, o.vLo, o.volEnd, o.vHi);
     }
 
     /* The syllable a trigger of a LYRIC INSTRUMENT sings on the lane whose
@@ -403,8 +403,7 @@ final class Trigger {
         /* The lane has one note volume, whatever its layers: without a number it
          * stays, and picks the layers as a volume written out would. */
         if (bare && rowVolOverride < 0) rowVolOverride = voice.noteVolume;
-        int gateVol = e.tsWideCells ? rowVolOverride >> 2 : rowVolOverride;
-        int seedVol = gateVol >= 0 && gateVol <= 0x3f ? gateVol : 0x3f;
+        int seedVol = rowVolOverride >= 0 ? zoneVol(e, rowVolOverride) : ZONE_VOL_MAX;
         if (inst.isFm()) {
             triggerFmRack(e, voice, vi, noteVal, inst, rowVolOverride, seedVol, bare);
             return;
@@ -592,14 +591,13 @@ final class Trigger {
         Inst inst = e.instruments[instId];
         NotePanSeed seed = new NotePanSeed();
         if (!inst.isMeta()) {
-            if (!Control.sounds(e, vi, instId, noteVal, narrowVolAxis(e, vol), src.relVel)) return;
+            if (!Control.sounds(e, vi, instId, noteVal, zoneVol(e, vol), src.relVel)) return;
             Voice r = releaseVoice(e, src, vi, instId, noteVal, vol, seed);
             r.activeAttenGain *= gain;
             r.relFollow = follow;
             return;
         }
-        int gateVol = e.tsWideCells ? vol >> 2 : vol;
-        int seedVol = gateVol >= 0 && gateVol <= 0x3f ? gateVol : 0x3f;
+        int seedVol = vol >= 0 ? zoneVol(e, vol) : ZONE_VOL_MAX;
         if (inst.isFm()) {
             Voice r = contextVoice(e, src, vi);     /* in the pool first: its operators come after it */
             triggerFmRack(e, r, vi, noteVal, inst, vol, seedVol, false);
@@ -662,8 +660,12 @@ final class Trigger {
         return n;
     }
 
-    static int narrowVolAxis(Engine e, int v) {
-        return iclamp(e.tsWideCells ? v >> 2 : v, 0, 0x3f);
+    /** A note volume on the axis every volume range is read against, a zone's,
+     *  a layer's, an operator's and a condition's: 0…255, a wide cell's volume
+     *  as it stands. A legacy cell's 0…63 is spread over it, each of the 64
+     *  staying inside the step of four its number names. */
+    static int zoneVol(Engine e, int v) {
+        return e.tsWideCells ? iclamp(v, 0, 0xff) : (iclamp(v, 0, 0x3f) * 255 + 31) / 63;
     }
 
     static void triggerNote(Engine e, Voice voice, double noteVal, int instId, int volOverride, FormantPatch lyricPatch) {
@@ -725,7 +727,6 @@ final class Trigger {
         boolean oplCarry = voice.oplCarry && voice.active && voice.opl != null;
         /* …and a PSG pair handed over the same way keeps its envelopes too. */
         boolean psgCarry = voice.psgCarry && voice.active && voice.psg != null;
-        int seedVolForLookup;
         /* Z $DFFF: what the strike leaves as it was — taken before the new
          * record comes in, whose envelopes then stand as long into themselves.
          * A sampled voice's only: a layered note, a rack, a chip and a tract
@@ -742,9 +743,8 @@ final class Trigger {
 
         if (instId != 0) voice.instrumentId = instId;
         Inst inst = e.instruments[voice.instrumentId];
-        if (volOverride >= 0) seedVolForLookup = narrowVolAxis(e, volOverride);
-        else if (instId != 0) seedVolForLookup = rowVolumeFromDefault(inst, null, 0x3f);
-        else seedVolForLookup = narrowVolAxis(e, voice.noteVolume);
+        int seedVolForLookup = zoneVol(e, volOverride >= 0 ? volOverride :
+            instId != 0 ? rowVolumeFromDefault(inst, null, e.volMax) : voice.noteVolume);
         /* The trigger takes its turn among the patches that contain it (§9.11). */
         Patch patch = Inst.takePatch(e, e.instruments[voice.instrumentId], noteVal, seedVolForLookup);
         applyActiveSample(voice, inst, patch);
@@ -1019,7 +1019,7 @@ final class Trigger {
         if (instId == 0) return;
         principalOf(e, instId, note, k);
         Inst newInst = e.instruments[k.newInstId];
-        Patch newPatch = Inst.resolvePatch(newInst, k.newNote, 0x3f);
+        Patch newPatch = Inst.resolvePatch(newInst, k.newNote, ZONE_VOL_MAX);
         k.newSmpPtr = newPatch != null ? newPatch.samplePtr : newInst.samplePtr;
         k.newSmpLen = newPatch != null ? newPatch.sampleLength : newInst.sampleLength;
 
@@ -1458,13 +1458,13 @@ final class Trigger {
             if (inst.meta.count > 0) inst = e.instruments[inst.meta.layers[0].instIdx & 0x3ff];
         } else if (inst.isMeta() && inst.meta.type == META_TYPE_LAYERED) {
             Meta.Layer[] layers = new Meta.Layer[META_MAX_LAYERS];
-            if (Inst.resolveMetaLayers(inst, note, 0x3f, layers) != 0) {
+            if (Inst.resolveMetaLayers(inst, note, ZONE_VOL_MAX, layers) != 0) {
                 at = pitchOf(layers[0], note);
                 inst = e.instruments[layers[0].instIdx & 0x3ff];
             }
         }
         boolean meta = inst.isMeta();
-        Patch patch = meta ? null : Inst.resolvePatch(inst, at, 0x3f);
+        Patch patch = meta ? null : Inst.resolvePatch(inst, at, ZONE_VOL_MAX);
         if (vol < 0 && instId != 0) vol = meta ? e.volMax : rowVolumeFromDefault(inst, patch, e.volMax);
         if (vol < 0) vol = v.noteVolume;
         v.instrumentId = 0;
@@ -1542,7 +1542,7 @@ final class Trigger {
             Release.arm(e, r, instId, noteVal);
             return;
         }
-        int seedVol = narrowVolAxis(e, vol);
+        int seedVol = zoneVol(e, vol);
         if (inst.isFm()) {
             Voice r = fxVoice(e, key, vi);
             triggerFmRack(e, r, vi, noteVal, inst, vol, seedVol, false);

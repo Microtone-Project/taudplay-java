@@ -141,6 +141,11 @@ final class C {
     static final int META_LAYER_FIXED_PITCH = 0x40;
     /** Byte 14 bit 6: the instrument's volume envelopes are 8-bit (file format §7.2). */
     static final int INST_VOLENV8 = 0x40;
+    /** A patch's byte 23, bit 7 (`W`, §9.11): its volume range is 0…255, not 0…63. */
+    static final int PATCH_VOL8 = 0x80;
+    /** The loudest volume of a volume range's axis (PitchExt.volInRange): what
+     *  is asked where no volume is known. */
+    static final int ZONE_VOL_MAX = 0xff;
     static final int FM_MAX_OPERATORS = 16;
     /* Bytes 4…253 hold an FM rack and its program; byte 255 is every record's
      * IMix id and byte 254 stays clear (FM_PROGRAM_END). */
