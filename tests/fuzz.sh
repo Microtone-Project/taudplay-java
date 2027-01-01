@@ -16,13 +16,14 @@ fail=0
 s=$first
 while [ "$s" -le "$last" ]; do
   f="$OUT/fuzz$s.taud"
-  node tests/gen_fuzz.mjs "$JS" "$s" "$f" 2>/dev/null
+  # (Never a song left here by an earlier run.)
+  node tests/gen_fuzz.mjs "$JS" "$s" "$f" 2>"$OUT/r.err" || { echo "seed $s: generator failed: $(tail -1 "$OUT/r.err")"; fail=1; s=$((s + 1)); continue; }
   n=$($TAUDPLAY "$f" | grep -c '^  \[')
   k=0
   while [ "$k" -lt "$n" ]; do
     for mode in fold binaural; do
       extra=""; [ "$mode" = binaural ] && extra="--binaural"
-      $NODE tests/ref_render.mjs "$JS" "$f" "$k" "$secs" "$OUT/r.f32" $mode 2>"$OUT/r.err" || { echo "seed $s song $k ($mode): JS failed: $(tail -1 $OUT/r.err)"; continue; }
+      $NODE tests/ref_render.mjs "$JS" "$f" "$k" "$secs" "$OUT/r.f32" $mode 2>"$OUT/r.err" || { echo "seed $s song $k ($mode): JS failed: $(tail -1 $OUT/r.err)"; fail=1; continue; }
       $TAUDPLAY "$f" -s "$k" -t "$secs" --raw "$OUT/j.f32" $extra 2>/dev/null || { echo "seed $s song $k ($mode): Java failed"; fail=1; continue; }
       printf 'seed %s song %s (%s):' "$s" "$k" "$mode"
       $COMPARE "$OUT/r.f32" "$OUT/j.f32" || fail=1

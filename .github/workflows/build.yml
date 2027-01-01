@@ -1,0 +1,115 @@
+# Builds the jars and holds them against the JavaScript library, bit for bit:
+# `make check`, in nine parts side by side (tests/ci.sh).
+#
+# RELEASES. The version is TaudPlayer.VERSION, and raising it is what ships: a
+# push to master whose version has no v<version> tag yet is tagged and put on
+# the releases page once every part has passed, with the very jars they passed
+# on (taudplay-<version>.jar and its sources). Any other push, and a pull
+# request, builds and tests only.
+#
+# The JavaScript library it is compared with is the one of the SAME version:
+# the newest commit of microtone-taudplay whose package.json has it. So that
+# one is pushed first.
+name: Build
+
+on:
+  push:
+    paths-ignore: ["**.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# On master a run waits for the one before it: a release is never cut short.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      release: ${{ steps.read.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: read
+        run: |
+          version=$(sed -n 's/.*String VERSION = "\([^"]*\)".*/\1/p' src/net/torvald/taudplay/TaudPlayer.java)
+          [ -n "$version" ]
+          release=false
+          if [ "$GITHUB_REF" = refs/heads/master ]; then
+            code=0; git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null || code=$?
+            case $code in
+              0) echo "v$version is released already: build and test only." ;;
+              2) release=true ;;      # no such tag
+              *) exit "$code" ;;
+            esac
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "taudplay-java $version, release: $release" >> "$GITHUB_STEP_SUMMARY"
+
+  check:
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [rest, 1 8, 2 8, 3 8, 4 8, 5 8, 6 8, 7 8, 8 8]
+    name: check (${{ matrix.part }})
+    steps:
+      - uses: actions/checkout@v5
+      # The oldest Java the jar promises to run on.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: The JavaScript library of the same version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          git clone -q https://github.com/Microtone-Project/microtone-taudplay ../microtone-taudplay
+          cd ../microtone-taudplay
+          for commit in $(git log --format=%H); do
+            if git show "$commit:package.json" 2> /dev/null | grep -q "\"version\": \"$VERSION\""; then
+              git -c advice.detachedHead=false checkout "$commit"
+              exit 0
+            fi
+          done
+          echo "::error::microtone-taudplay has no version $VERSION: push that one first."
+          exit 1
+      - run: sh tests/ci.sh ${{ matrix.part }}
+      - if: matrix.part == 'rest'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cp build/taudplay.jar "taudplay-$VERSION.jar"
+          cp build/taudplay-sources.jar "taudplay-$VERSION-sources.jar"
+      - if: matrix.part == 'rest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jars
+          path: taudplay-*.jar
+          if-no-files-found: error
+
+  release:
+    needs: [version, check]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: jars
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" taudplay-*.jar --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "taudplay-java $VERSION" --notes "In sync with Microtone $VERSION"
